@@ -1,0 +1,1870 @@
+// ==UserScript==
+// @name         Carter+
+// @namespace    https://by-jass.carter-plus
+// @version      4.0.2
+// @description  carter+ by jass v4: ctrl + drag a box over seats. select+ (instant), smart (n connected seats), add+ (one by one, slower), tixgrab (shift + click one seat = whole row). reads ticketmaster seat attributes directly, then hits the reserve button. one panel (shift+alt).
+// @author       Jass
+// @match        https://*.ticketmaster.com/*
+// @match        https://*.ticketmaster.ca/*
+// @match        https://*.ticketmaster.co.uk/*
+// @match        https://*.ticketmaster.com.au/*
+// @match        https://*.ticketmaster.co.nz/*
+// @match        https://*.ticketmaster.ie/*
+// @match        https://*.ticketmaster.de/*
+// @match        https://*.ticketmaster.fr/*
+// @match        https://*.ticketmaster.es/*
+// @match        https://*.ticketmaster.it/*
+// @match        https://*.ticketmaster.nl/*
+// @match        https://*.ticketmaster.be/*
+// @match        https://*.ticketmaster.at/*
+// @match        https://*.ticketmaster.ch/*
+// @match        https://*.ticketmaster.dk/*
+// @match        https://*.ticketmaster.fi/*
+// @match        https://*.ticketmaster.no/*
+// @match        https://*.ticketmaster.se/*
+// @match        https://*.ticketmaster.pl/*
+// @match        https://*.ticketmaster.cz/*
+// @match        https://*.ticketmaster.ae/*
+// @match        https://*.ticketmaster.sg/*
+// @match        https://*.ticketmaster.co.za/*
+// @match        https://*.ticketmaster.cl/*
+// @match        https://*.ticketmaster.com.mx/*
+// @match        https://*.ticketmaster.com.br/*
+// @run-at       document-start
+// @noframes
+// @grant        none
+// ==/UserScript==
+
+(function () {
+  'use strict';
+  if (window.__carterPlusLoaded) return;
+  window.__carterPlusLoaded = true;
+
+  const TAB_KEY = 'carter_plus_tab4';
+  const QTY = ['max', 1, 2, 3, 4, 5, 6, 7, 8];
+  const ADD_GAP = 30;
+  const panelBlocked = () => /checkout|authori[sz]ation/i.test(location.href);
+  const median = (a) => { if (!a.length) return 0; const s = [...a].sort((x, y) => x - y), m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
+
+  const st = { on: true, qty: 2, multi: false, mode: 'select', tgOn: true, tgQty: 'max', tgReserve: true, sound: true };
+  try { Object.assign(st, JSON.parse(sessionStorage.getItem(TAB_KEY) || '{}')); } catch (_) {}
+  if (st.mode !== 'smart' && st.mode !== 'select' && st.mode !== 'add') st.mode = 'select';
+  if (st.mode !== 'smart') st.multi = false;
+  if (!QTY.includes(st.tgQty)) st.tgQty = 'max';
+  for (const k of ['on', 'multi', 'tgOn', 'tgReserve', 'sound']) st[k] = !!st[k];
+  const save = () => { try { sessionStorage.setItem(TAB_KEY, JSON.stringify({ on: st.on, qty: st.qty, multi: st.multi, mode: st.mode, tgOn: st.tgOn, tgQty: st.tgQty, tgReserve: st.tgReserve, sound: st.sound })); } catch (_) {} };
+
+  const SEAT = '[data-component="svg__seat"]';
+  const AVAIL_Q = SEAT + '.is-available,' + SEAT + '[data-statuses~="is-available"]';
+  const SELECTED_Q = SEAT + '[class*="selected"],' + SEAT + '[data-statuses*="selected"]';
+  const NOT_FREE = /\b(is-selected|selected|is-sold|sold|is-held|held|is-unavailable|unavailable)\b/i;
+  const seatFree = (el) => !NOT_FREE.test((el.getAttribute('class') || '') + ' ' + (el.getAttribute('data-statuses') || ''));
+  const seatAvail = (el) => el.matches(AVAIL_Q) && seatFree(el);
+  const RES_SEL = ['[data-cs-override-id="reserve-cta"]', '#offer-card-buy-button', '[data-bdd="offer-card-buy-button"]', 'button[aria-label="Reserve Tickets"]'];
+  function fastReserve() {
+    for (const s of RES_SEL) {
+      const el = document.querySelector(s);
+      if (el && !el.closest('[data-carter]') && visible(el)) return el;
+    }
+    return null;
+  }
+
+  const h = (tag, props, ...kids) => {
+    const e = document.createElement(tag);
+    for (const k in props || {}) { if (k === 'text') e.textContent = props[k]; else e.setAttribute(k, props[k]); }
+    for (const c of kids) if (c) e.append(c);
+    return e;
+  };
+  function addCss(root, css) {
+    try { const s = new CSSStyleSheet(); s.replaceSync(css); root.adoptedStyleSheets = [s]; }
+    catch (_) { const el = document.createElement('style'); el.textContent = css; root.appendChild(el); }
+  }
+  const mc = new MessageChannel();
+  let waiters = [];
+  mc.port1.onmessage = () => { const w = waiters; waiters = []; w.forEach((f) => f()); };
+  const yieldNow = () => new Promise((res) => { waiters.push(res); mc.port2.postMessage(0); });
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  function visible(el) {
+    const r = el.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2) return false;
+    const cs = getComputedStyle(el);
+    return cs.visibility !== 'hidden' && cs.display !== 'none' && parseFloat(cs.opacity || '1') > 0.05;
+  }
+  const parentOf = (el) => { if (el.parentElement) return el.parentElement; const r = el.getRootNode && el.getRootNode(); return r && r.host ? r.host : null; };
+  function* walk(r) { for (const el of r.querySelectorAll('*')) { yield el; if (el.shadowRoot) yield* walk(el.shadowRoot); } }
+
+  const api = {};
+  const logs = [];
+  let ui = null;
+  const pad2 = (n) => String(n).padStart(2, '0');
+  function log(obj) {
+    const d = new Date();
+    const line = JSON.stringify(Object.assign({ t: pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds()) }, obj));
+    logs.push(line);
+    if (logs.length > 80) logs.shift();
+    if (ui) ui.addLine(line);
+  }
+
+  let audio = null, resumeArmed = false;
+  function primeAudio() {
+    try {
+      if (!audio) { const AC = window.AudioContext || window.webkitAudioContext; if (AC) audio = new AC(); }
+      if (audio && audio.state === 'suspended') {
+        audio.resume().catch(() => {});
+        if (!resumeArmed) {
+          resumeArmed = true;
+          const again = () => { resumeArmed = false; if (audio && audio.state === 'suspended') audio.resume().catch(() => {}); };
+          ['pointerdown', 'keydown', 'mousemove'].forEach((t) => window.addEventListener(t, again, { once: true, capture: true }));
+        }
+      }
+    } catch (_) {}
+  }
+  function setSound(v) {
+    st.sound = v; save();
+    log({ sound: v ? 'on' : 'off' });
+    if (v) { primeAudio(); if (api.tTick) api.tTick(); }
+    if (ui) ui.render();
+  }
+
+  const UI_CSS = `
+    :host { all: initial; }
+    .card { --pu: #c792ff; --ye: #ffd400; --gr: #39ff6a; --cy: #4de1ff; --pk: #ff6ac1; --or: #ffb454; --bl: #6ea8ff; --rd: #ff5c6c; --li: #b9ff7a; --gy: #7d8590;
+      position: fixed; top: 8px; right: 8px; width: 344px; box-sizing: border-box; padding: 14px 16px 12px; background: #05040a; color: var(--gy);
+      font: 13px/1.6 "Roboto Mono", ui-monospace, "Cascadia Mono", Consolas, "Courier New", monospace;
+      border: 1px solid rgba(199,146,255,.55); border-radius: 10px;
+      box-shadow: 0 0 0 1px #1a1030, 0 0 22px rgba(199,146,255,.25);
+      user-select: none; z-index: 2147483647; text-transform: lowercase; }
+    .card[hidden] { display: none; }
+    .c-pu { color: var(--pu); } .c-ye { color: var(--ye); } .c-gr { color: var(--gr); } .c-cy { color: var(--cy); } .c-pk { color: var(--pk); }
+    .c-or { color: var(--or); } .c-bl { color: var(--bl); } .c-rd { color: var(--rd); } .c-li { color: var(--li); } .c-gy { color: var(--gy); }
+    .head { display: flex; align-items: flex-start; justify-content: space-between; cursor: move; }
+    .title { font-size: 20px; font-weight: 700; letter-spacing: .02em; }
+    .by { font-size: 11px; margin-top: -2px; }
+    .rst { cursor: pointer; background: transparent; border: 1px solid currentColor; border-radius: 6px; width: 28px; height: 28px; font: 16px/1 inherit; }
+    .rst:hover { box-shadow: 0 0 12px currentColor; }
+    .code { margin-top: 10px; white-space: pre; }
+    .line { display: flex; align-items: center; gap: 8px; min-height: 26px; }
+    .ind { white-space: pre; }
+    .sw { position: relative; width: 38px; height: 18px; border: 1px solid #6b2c35; border-radius: 10px; background: #12060a; cursor: pointer; flex: none; transition: background .2s, border-color .2s; }
+    .sw::after { content: ''; position: absolute; top: 2px; left: 2px; width: 12px; height: 12px; border-radius: 50%; background: #6b2c35; transition: transform .2s, background .2s; }
+    .sw.on { border-color: var(--gr); background: #06260f; }
+    .sw.on::after { transform: translateX(20px); background: var(--gr); }
+    .q { cursor: pointer; min-width: 52px; text-align: center; border: 1px solid currentColor; border-radius: 5px; background: #0c0a14; padding: 0 8px; font: inherit; }
+    .q:hover { box-shadow: 0 0 10px currentColor; }
+    .q:active { transform: scale(.94); }
+    .q.v-str { color: var(--li); } .q.v-num { color: var(--or); } .q.v-bool { color: var(--pu); } .q.v-off { color: var(--rd); opacity: .85; }
+    .log { margin-top: 10px; height: 170px; box-sizing: border-box; padding: 8px 9px; overflow: hidden; display: flex; flex-direction: column; justify-content: flex-end;
+      border: 1px solid rgba(77,225,255,.3); border-radius: 7px; background: #04030a; font-size: 10.5px; line-height: 1.45; }
+    .l { white-space: pre-wrap; word-break: break-all; }
+    .foot { margin-top: 8px; font-size: 10.5px; }
+  `;
+  const KEYCOL = { t: 'c-gy', pack: 'c-pu', selected: 'c-gr', selection: 'c-gr', found: 'c-gr', add: 'c-gr', reserve: 'c-or', dialog: 'c-cy', limit: 'c-ye', orphan: 'c-pk',
+    done: 'c-gr', error: 'c-rd', say: 'c-rd', power: 'c-pk', tixgrab: 'c-pu', tix_quantity: 'c-bl', tix_reserve: 'c-or', quantity: 'c-cy', sound: 'c-bl', mode: 'c-li', type: 'c-ye',
+    idle: 'c-gy', scan: 'c-bl', waiting: 'c-gy', retry: 'c-or', released: 'c-or', selections: 'c-li', alarm: 'c-rd', page: 'c-cy' };
+  const BADVAL = /fail|not available|unavailable|sorry|gave up|no seat|not found|not ready|missed|skipped|not confirmed|ignored/i;
+  function buildUI() {
+    const host = h('div', { 'data-carter': '' });
+    host.style.cssText = 'all:initial;position:fixed;top:0;left:0;width:0;height:0;z-index:2147483647;';
+    const root = host.attachShadow({ mode: 'closed' });
+    addCss(root, UI_CSS);
+    const card = h('div', { class: 'card' });
+    card.hidden = true;
+    const span = (cls, text) => h('span', { class: cls, text });
+    const reset = h('button', { class: 'rst c-cy', title: 'reset', text: '\u21bb' });
+    const title = h('div', { class: 'title' }, span('c-ye', '_carter'), span('c-pu', '+'));
+    const head = h('div', { class: 'head' }, h('div', {}, title, h('div', { class: 'by c-gr', text: 'by_jass' })), reset);
+    const swC = h('div', { class: 'sw', role: 'switch', tabindex: '0' });
+    const modeBtn = h('button', { class: 'q' });
+    const qBtn = h('button', { class: 'q' });
+    const typeBtn = h('button', { class: 'q' });
+    const swT = h('div', { class: 'sw', role: 'switch', tabindex: '0' });
+    const tqBtn = h('button', { class: 'q' });
+    const resBtn = h('button', { class: 'q' });
+    const sndBtn = h('button', { class: 'q' });
+    const row = (k, kc, ctl, last) => h('div', { class: 'line' }, span('ind', '  '), span(kc, '"' + k + '":'), ctl, span('c-gy', last ? '' : ','));
+    const code = h('div', { class: 'code' },
+      h('div', { class: 'line' }, span('c-ye', '{')),
+      row('power', 'c-pk', swC), row('mode', 'c-li', modeBtn), row('quantity', 'c-cy', qBtn), row('type', 'c-ye', typeBtn),
+      row('tixgrab', 'c-pu', swT), row('tix_quantity', 'c-bl', tqBtn), row('reserve', 'c-or', resBtn), row('sound', 'c-gr', sndBtn, true),
+      h('div', { class: 'line' }, span('c-ye', '}'))
+    );
+    const logEl = h('div', { class: 'log' });
+    const foot = h('div', { class: 'foot' }, span('c-gy', '// shift+alt to hide'));
+    card.append(head, code, logEl, foot);
+    root.append(card);
+
+    const key = (el, fn) => el.addEventListener('keydown', (e) => { if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); fn(); } });
+    swC.addEventListener('click', () => api.cPower());
+    key(swC, () => api.cPower());
+    modeBtn.addEventListener('click', () => api.cMode());
+    qBtn.addEventListener('click', () => api.cQty());
+    typeBtn.addEventListener('click', () => api.cType());
+    swT.addEventListener('click', () => api.tPower());
+    key(swT, () => api.tPower());
+    tqBtn.addEventListener('click', () => api.tQty());
+    resBtn.addEventListener('click', () => api.tReserve());
+    sndBtn.addEventListener('click', () => setSound(!st.sound));
+    reset.addEventListener('click', () => {
+      api.cReset(); api.tReset();
+      logs.length = 0; ui.clear();
+      log({ idle: 'reset' });
+    });
+
+    let drag = null;
+    head.addEventListener('pointerdown', (e) => {
+      if (e.target === reset) return;
+      const r = card.getBoundingClientRect();
+      drag = { dx: e.clientX - r.left, dy: e.clientY - r.top };
+      head.setPointerCapture(e.pointerId);
+    });
+    head.addEventListener('pointermove', (e) => {
+      if (!drag) return;
+      card.style.right = 'auto'; card.style.left = Math.max(0, e.clientX - drag.dx) + 'px'; card.style.top = Math.max(0, e.clientY - drag.dy) + 'px';
+    });
+    head.addEventListener('pointerup', () => { drag = null; });
+
+    function valSpan(v, k) {
+      if (typeof v === 'number') return span('c-or', String(v));
+      if (typeof v === 'boolean') return span('c-pu', String(v));
+      if (v && typeof v === 'object') return span('c-gy', JSON.stringify(v));
+      const sv = String(v);
+      if (k === 'error' || k === 'say' || BADVAL.test(sv)) return span('c-rd', '"' + sv + '"');
+      if (k === 't') return span('c-gy', '"' + sv + '"');
+      return span('c-li', '"' + sv + '"');
+    }
+    function addLine(text) {
+      let o = null;
+      try { o = JSON.parse(text); } catch (_) {}
+      const d = h('div', { class: 'l' });
+      if (!o) d.textContent = text;
+      else {
+        d.append(span('c-ye', '{'));
+        const ks = Object.keys(o);
+        ks.forEach((k, i) => {
+          d.append(span(KEYCOL[k] || 'c-cy', '"' + k + '"'), span('c-gy', ':'), valSpan(o[k], k), span('c-gy', i < ks.length - 1 ? ',\u200b' : ''));
+        });
+        d.append(span('c-ye', '}'));
+      }
+      logEl.appendChild(d);
+      while (logEl.childNodes.length > 40) logEl.removeChild(logEl.firstChild);
+    }
+    function clear() { while (logEl.firstChild) logEl.removeChild(logEl.firstChild); }
+    function render() {
+      const val = (btn, cls, text) => { btn.className = 'q ' + cls; btn.textContent = text; };
+      swC.classList.toggle('on', st.on);
+      swC.setAttribute('aria-checked', String(st.on));
+      val(modeBtn, 'v-str', '"' + (st.mode === 'select' ? 'select+' : st.mode === 'add' ? 'add+' : 'smart') + '"');
+      val(qBtn, 'v-num', String(st.qty));
+      val(typeBtn, 'v-str', '"' + (st.mode === 'select' ? 'selection' : st.mode === 'add' ? 'one-by-one' : (st.multi ? 'multi' : 'single')) + '"');
+      swT.classList.toggle('on', st.tgOn);
+      swT.setAttribute('aria-checked', String(st.tgOn));
+      if (st.tgQty === 'max') val(tqBtn, 'v-str', '"max"'); else val(tqBtn, 'v-num', String(st.tgQty));
+      val(resBtn, st.tgReserve ? 'v-str' : 'v-off', st.tgReserve ? '"auto"' : '"off"');
+      val(sndBtn, st.sound ? 'v-bool' : 'v-off', String(st.sound));
+    }
+    logs.slice(-40).forEach(addLine);
+    ui = { host, card, render, addLine, clear, toggle() { card.hidden = !card.hidden; render(); }, hide() { card.hidden = true; } };
+    render();
+    document.documentElement.appendChild(host);
+  }
+  function togglePopup() {
+    if (panelBlocked()) return;
+    if (!ui) buildUI();
+    else if (!ui.host.isConnected) document.documentElement.appendChild(ui.host);
+    ui.toggle();
+  }
+
+  let chordDirty = false;
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'Shift' || e.key === 'Alt') {
+      if (!e.repeat && e.shiftKey && e.altKey && !e.ctrlKey && !e.metaKey && !chordDirty) togglePopup();
+    } else if (e.shiftKey || e.altKey) chordDirty = true;
+  }, true);
+  window.addEventListener('keyup', (e) => { if (!e.shiftKey && !e.altKey) chordDirty = false; }, true);
+
+  (function carterEngine() {
+    const RES_KEY = 'carter_plus_reserved';
+    const BLOCK = /checkout|authori[sz]ation/i;
+    const blocked = () => BLOCK.test(location.href);
+    const IS_MAC = /Mac|iPhone|iPad/i.test(navigator.platform || '');
+    const hasMod = (e) => (IS_MAC ? e.metaKey : e.ctrlKey);
+
+    function siren() {
+      if (!st.sound) return;
+      primeAudio();
+      if (!audio) return;
+      const ctx = audio, DUR = 5, CYC = 0.2, t0 = ctx.currentTime + 0.02;
+      const master = ctx.createGain();
+      master.gain.setValueAtTime(1, t0); master.gain.setValueAtTime(1, t0 + DUR - 0.05); master.gain.linearRampToValueAtTime(0, t0 + DUR);
+      const comp = ctx.createDynamicsCompressor(); master.connect(comp); comp.connect(ctx.destination);
+      const o1 = ctx.createOscillator(), o2 = ctx.createOscillator(), g1 = ctx.createGain(), g2 = ctx.createGain();
+      o1.type = 'sawtooth'; o2.type = 'square'; g1.gain.value = 0.6; g2.gain.value = 0.25;
+      o1.connect(g1); o2.connect(g2); g1.connect(master); g2.connect(master);
+      o1.frequency.setValueAtTime(750, t0); o2.frequency.setValueAtTime(375, t0);
+      for (let t = 0; t < DUR; t += CYC) {
+        o1.frequency.linearRampToValueAtTime(1900, t0 + t + CYC / 2); o1.frequency.linearRampToValueAtTime(750, t0 + t + CYC);
+        o2.frequency.linearRampToValueAtTime(950, t0 + t + CYC / 2); o2.frequency.linearRampToValueAtTime(375, t0 + t + CYC);
+      }
+      o1.start(t0); o2.start(t0); o1.stop(t0 + DUR); o2.stop(t0 + DUR);
+      const again = () => { if (audio.state === 'suspended') audio.resume(); };
+      ['pointerdown', 'keydown', 'mousemove'].forEach((t) => window.addEventListener(t, again, { once: true, capture: true }));
+    }
+    function markReserved() {
+      const t = String(Date.now());
+      try { sessionStorage.setItem(RES_KEY, t); } catch (_) {}
+      try { if (!window.name || window.name.startsWith('carter_')) window.name = 'carter_' + t; } catch (_) {}
+    }
+    function takeReservedFlag() {
+      let t = 0;
+      try { t = +sessionStorage.getItem(RES_KEY) || 0; } catch (_) {}
+      if (!t) { const m = /^carter_(\d+)$/.exec(window.name || ''); if (m) t = +m[1]; }
+      try { sessionStorage.removeItem(RES_KEY); } catch (_) {}
+      if (/^carter_\d+$/.test(window.name || '')) { try { window.name = ''; } catch (_) {} }
+      return t && Date.now() - t < 10 * 60 * 1000;
+    }
+
+    let suspended = false, announced = false;
+    function onBlockedPage() {
+      if (!suspended) {
+        suspended = true;
+        clearBoxes(); stopWatch(); stopDialogWatch(); dropSelect();
+        if (ui) ui.hide();
+      }
+      if (!announced && takeReservedFlag()) {
+        announced = true;
+        log({ alarm: 5, url: 'checkout' });
+        siren();
+      }
+    }
+
+    const BOX_CSS = `.box{position:absolute;box-sizing:border-box;border:1.5px solid #ff2a1a;border-radius:3px;background:rgba(255,40,20,.10);pointer-events:none}
+      .box.sel{border-color:#0b2fc9;background:rgba(11,47,201,.16)}
+      .box.gold{border-color:#ffc21a;background:rgba(255,190,20,.10)}
+      .box.flash{animation:fl .5s ease-out}
+      @keyframes fl{0%{background:rgba(255,255,255,.5)}}`;
+    let boxHost = null, boxRoot = null;
+    function ensureBoxHost() {
+      if (!boxHost) {
+        boxHost = h('div', { 'data-carter': '' });
+        boxHost.style.cssText = 'all:initial;position:absolute;left:0;top:0;width:0;height:0;overflow:visible;z-index:2147483646;pointer-events:none;';
+        boxRoot = boxHost.attachShadow({ mode: 'closed' });
+        addCss(boxRoot, BOX_CSS);
+      }
+      if (!boxHost.isConnected) document.documentElement.appendChild(boxHost);
+    }
+
+    let epoch = 0, rects = [], boxEls = [], curRect = null, curBox = null;
+    let armed = false, done = false, scanning = false, dragging = false;
+    let sx = 0, sy = 0, cx = 0, cy = 0, styleEl = null, swallowUntil = 0, held = false, lastInput = 0;
+    let phase = 'idle', reserveAt = 0, attempts = 0, lastT = [];
+    let fixing = false, orphanTries = 0;
+    let modDown = false, pend = false, dirty = true;
+    const pickedKeys = new Set();
+    const lastStats = { cands: 0 };
+    const px = (e) => e.clientX + window.scrollX;
+    const py = (e) => e.clientY + window.scrollY;
+    const engineOn = () => st.on && !blocked();
+    const multiOn = () => st.mode === 'smart' && st.multi;
+    const tone = () => (st.mode === 'add' ? 'box gold' : 'box');
+    const keyOf = (x, y) => Math.round((x + window.scrollX) / 6) + ':' + Math.round((y + window.scrollY) / 6);
+    function dropSelect() { pend = false; pickedKeys.clear(); }
+
+    function place(el, r) {
+      if (!el || !r) return;
+      const t = el.style;
+      t.left = r.l + 'px'; t.top = r.t + 'px'; t.width = (r.r - r.l) + 'px'; t.height = (r.b - r.t) + 'px';
+    }
+    function clearBoxes() {
+      epoch++; armed = false; done = false; scanning = false; phase = st.on ? 'idle' : 'off';
+      orphanTries = 0;
+      rects = []; boxEls.forEach((e) => e.remove()); boxEls = [];
+      if (curBox) { curBox.remove(); curBox = null; }
+      curRect = null;
+      stopWatch(); stopDialogWatch();
+    }
+    const injectStyle = () => {
+      styleEl = document.createElement('style');
+      styleEl.textContent = 'html, html * { -webkit-user-select: none !important; user-select: none !important; -webkit-user-drag: none !important; }';
+      (document.head || document.documentElement).appendChild(styleEl);
+    };
+    const removeStyle = () => { if (styleEl) { styleEl.remove(); styleEl = null; } };
+    const block = (e) => { e.preventDefault(); e.stopImmediatePropagation(); };
+    const overlap = (a, b) => !(a.r < b.l || a.l > b.r || a.b < b.t || a.t > b.b);
+
+    function onDown(e) {
+      if (!e.isTrusted) return;
+      if (dragging) { block(e); return; }
+      if (!engineOn() || e.button !== 0 || !hasMod(e)) return;
+      block(e);
+      primeAudio();
+      ensureBoxHost();
+      modDown = true;
+      const X = px(e), Y = py(e);
+      if (multiOn()) {
+        if (rects.some((r) => X >= r.l && X <= r.r && Y >= r.t && Y <= r.b)) { log({ selection: 'ignored', why: 'starts inside an existing box' }); return; }
+      } else if (rects.length) clearBoxes();
+      dragging = true;
+      sx = cx = X; sy = cy = Y;
+      try { document.getSelection().removeAllRanges(); } catch (_) {}
+      injectStyle();
+      curBox = h('div', { class: st.mode === 'select' ? 'box sel' : tone() });
+      boxRoot.appendChild(curBox);
+      drawDrag();
+    }
+    function drawDrag() { curRect = { l: Math.min(sx, cx), t: Math.min(sy, cy), r: Math.max(sx, cx), b: Math.max(sy, cy) }; place(curBox, curRect); }
+    function onMove(e) {
+      if (!dragging || !e.isTrusted) return;
+      block(e);
+      if (e.buttons === 0) { finishDrag(); return; }
+      cx = px(e); cy = py(e);
+      drawDrag();
+    }
+    function onUp(e) {
+      if (!e.isTrusted) return;
+      if (dragging) {
+        block(e);
+        if (e.button === 0) { cx = px(e); cy = py(e); finishDrag(); }
+        return;
+      }
+      if (Date.now() < swallowUntil) block(e);
+    }
+    function finishDrag() {
+      dragging = false; swallowUntil = Date.now() + 150;
+      removeStyle();
+      drawDrag();
+      const r = curRect, el = curBox;
+      curRect = null; curBox = null;
+      if (rects.some((o) => overlap(r, o))) { el.remove(); log({ selection: 'ignored', why: 'overlaps an existing box' }); return; }
+      rects.push(r); boxEls.push(el);
+      log({ selection: 'created', id: rects.length, size: Math.round(r.r - r.l) + 'x' + Math.round(r.b - r.t), boxes: rects.length });
+      if (st.mode === 'select') {
+        el.className = 'box sel';
+        pend = true;
+        startDialogWatch();
+        if (!modDown) commitSelect();
+        return;
+      }
+      el.className = tone() + ' armed';
+      if (phase === 'idle' || phase === 'scan' || phase === 'done' || phase === 'off') { armed = true; done = false; phase = 'scan'; attempts = 0; startWatch(); }
+      startDialogWatch();
+      dirty = true;
+      scan();
+    }
+    function cancelDrag() {
+      if (!dragging) return;
+      dragging = false; removeStyle();
+      if (curBox) { curBox.remove(); curBox = null; }
+      curRect = null;
+    }
+    const onClick = (e) => { if (e.isTrusted && Date.now() < swallowUntil) block(e); };
+    const onGuard = (e) => { if (dragging || Date.now() < swallowUntil) block(e); };
+    const onKey = (e) => { if (dragging && e.key === 'Escape') { block(e); cancelDrag(); } };
+    const track = (e) => {
+      if (!e.isTrusted || dragging) return;
+      const t = performance.now();
+      if (e.type === 'pointerdown') { if (e.button === 0 && hasMod(e) && engineOn()) return; held = true; lastInput = t; }
+      else if (e.type === 'pointerup' || e.type === 'pointercancel') { held = false; lastInput = t; }
+      else if (e.type === 'wheel') lastInput = t;
+    };
+    ['pointerdown', 'pointerup', 'pointercancel', 'wheel'].forEach((t) => window.addEventListener(t, track, { capture: true, passive: true }));
+    const o = { capture: true, passive: false };
+    ['pointerdown', 'mousedown'].forEach((t) => window.addEventListener(t, onDown, o));
+    ['pointermove', 'mousemove'].forEach((t) => window.addEventListener(t, onMove, o));
+    ['pointerup', 'mouseup'].forEach((t) => window.addEventListener(t, onUp, o));
+    window.addEventListener('click', onClick, o);
+    ['contextmenu', 'dragstart', 'selectstart', 'dragenter', 'dragover'].forEach((t) => window.addEventListener(t, onGuard, o));
+    window.addEventListener('keydown', onKey, o);
+    window.addEventListener('keyup', (e) => {
+      if (!(IS_MAC ? e.key === 'Meta' : e.key === 'Control')) return;
+      modDown = false;
+      if (st.mode !== 'select' || !engineOn()) return;
+      if (dragging) finishDrag(); else commitSelect();
+    }, true);
+    window.addEventListener('blur', () => { held = false; modDown = false; cancelDrag(); });
+
+    const STRONG = 'input[type=checkbox],input[type=radio],input[type=button],input[type=submit],input[type=reset],button,summary,a[href],[role=checkbox],[role=radio],[role=button],[role=switch],[role=menuitemcheckbox],[role=menuitemradio],[role=option],[role=tab],[role=link],[aria-checked],[aria-pressed]';
+    const WEAK = 'label,[data-seat],[data-seat-id],[data-seatid],[class*="seat" i],[onclick]';
+    const TAKEN = /\b(selected|sold|taken|unavailable|disabled|occupied|reserved|booked|checked)\b/i;
+    const PK = { span: 1.5, tol: 0.4, ang: 28, cons: 25, vote: 1.12 };
+
+    function isAvailable(el) {
+      if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+      if (el.tagName === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio') && el.checked) return false;
+      for (const a of ['aria-checked', 'aria-pressed', 'aria-selected']) if (el.getAttribute(a) === 'true') return false;
+      if (el.tagName === 'SUMMARY' && el.parentElement && el.parentElement.open) return false;
+      const cls = el.getAttribute('class');
+      return !(cls && TAKEN.test(cls));
+    }
+
+    const NATIVE = /^(INPUT|BUTTON|A|SELECT|SUMMARY|LABEL|TEXTAREA)$/;
+    const parseRGB = (v) => { const m = /rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[,\s/]+([\d.]+))?/.exec(v || ''); return m ? { r: +m[1], g: +m[2], b: +m[3], a: m[4] === undefined ? 1 : +m[4] } : null; };
+    function toHsl({ r, g, b }) {
+      r /= 255; g /= 255; b /= 255;
+      const mx = Math.max(r, g, b), mn = Math.min(r, g, b), l = (mx + mn) / 2, d = mx - mn;
+      let hh = 0, ss = 0;
+      if (d) { ss = d / (1 - Math.abs(2 * l - 1)); hh = mx === r ? ((g - b) / d) % 6 : mx === g ? (b - r) / d + 2 : (r - g) / d + 4; hh *= 60; if (hh < 0) hh += 360; }
+      return { h: hh, s: ss, l };
+    }
+    function paint(el, d) {
+      const cs = getComputedStyle(el), svg = el instanceof SVGElement, container = svg && /^(g|use|svg|a)$/i.test(el.tagName);
+      if (!container) {
+        const c = svg ? (parseRGB(cs.fill) || parseRGB(cs.stroke)) : parseRGB(cs.backgroundColor);
+        if (c && c.a >= 0.1) return c;
+      }
+      if (d < 2) for (const k of el.children) { const r = paint(k, d + 1); if (r) return r; }
+      if (container) { const c = parseRGB(cs.fill); if (c && c.a >= 0.1) return c; }
+      return null;
+    }
+    function seatLike(el, rc, cs) {
+      if (NATIVE.test(el.tagName) || rc.width > 64 || rc.height > 64) return false;
+      if (el instanceof SVGElement || /seat/i.test(el.getAttribute('class') || '') || el.hasAttribute('data-seat')) return true;
+      const br = cs.borderRadius || '';
+      return /%/.test(br) ? parseFloat(br) >= 40 : parseFloat(br) >= Math.min(rc.width, rc.height) / 2 - 1;
+    }
+    function blueOk(el, rc, cs) {
+      if (!seatLike(el, rc, cs)) return true;
+      if (/resale|verified/i.test((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '') + ' ' + (el.getAttribute('class') || '') + ' ' + (el.getAttribute('data-testid') || ''))) return false;
+      const c = paint(el, 0);
+      if (!c) return true;
+      const { h: hh, s: ss } = toHsl(c);
+      return ss >= 0.2 && hh >= 190 && hh <= 270;
+    }
+
+    function viewRects() {
+      const out = [];
+      for (const r of rects) {
+        const v = { l: r.l - window.scrollX, t: r.t - window.scrollY, r: r.r - window.scrollX, b: r.b - window.scrollY };
+        if (v.r < 0 || v.b < 0 || v.l > innerWidth || v.t > innerHeight) continue;
+        out.push(v);
+      }
+      return out;
+    }
+
+    function fastItems(sels) {
+      if (!document.querySelector(SEAT)) return null;
+      const items = [], inSet = new Set(), groups = new Set();
+      const inBox = (x, y) => { for (const q of sels) if (x >= q.l && x <= q.r && y >= q.t && y <= q.b) return true; return false; };
+      for (const el of document.querySelectorAll(AVAIL_Q)) {
+        if (!seatFree(el)) continue;
+        const rc = el.getBoundingClientRect();
+        if (rc.width <= 0 || rc.height <= 0) continue;
+        const x = rc.left + rc.width / 2, y = rc.top + rc.height / 2;
+        if (!inBox(x, y)) continue;
+        items.push({ el, cand: true, x, y, w: rc.width, h: rc.height });
+        inSet.add(el); groups.add(el.parentNode);
+      }
+      if (!items.length) return items;
+      for (const g of groups) {
+        if (!g || !g.children) continue;
+        for (const el of g.children) {
+          if (inSet.has(el) || !el.matches || !el.matches(SEAT)) continue;
+          const rc = el.getBoundingClientRect();
+          if (rc.width <= 0 || rc.height <= 0) continue;
+          items.push({ el, cand: false, x: rc.left + rc.width / 2, y: rc.top + rc.height / 2, w: rc.width, h: rc.height });
+        }
+      }
+      return items;
+    }
+
+    function genericRegion(sels) {
+      const vw = innerWidth, vh = innerHeight, M = 80;
+      const B = { l: Math.min(...sels.map((q) => q.l)), t: Math.min(...sels.map((q) => q.t)), r: Math.max(...sels.map((q) => q.r)), b: Math.max(...sels.map((q) => q.b)) };
+      const hit = (rc) => sels.some((q) => !(rc.right < q.l - 1 || rc.left > q.r + 1 || rc.bottom < q.t - 1 || rc.top > q.b + 1));
+      const near = [], all = new Set(), strong = new Set();
+      for (const el of walk(document)) {
+        if (el.hasAttribute('data-carter')) continue;
+        const rc = el.getBoundingClientRect();
+        if (rc.width <= 0 || rc.height <= 0) continue;
+        if (rc.right < B.l - M || rc.left > B.r + M || rc.bottom < B.t - M || rc.top > B.b + M) continue;
+        near.push({ el, rc });
+        if (!hit(rc)) continue;
+        const tag = el.tagName;
+        if (tag === 'HTML' || tag === 'BODY') continue;
+        const cs = getComputedStyle(el);
+        if (cs.visibility === 'hidden' || cs.pointerEvents === 'none') continue;
+        const sg = el.matches(STRONG);
+        let w = !sg && el.matches(WEAK);
+        if (!sg && !w) {
+          if (cs.cursor !== 'pointer') continue;
+          const p = parentOf(el);
+          if (p && getComputedStyle(p).cursor === 'pointer') continue;
+          w = true;
+        }
+        if (!sg && rc.width * rc.height > vw * vh * 0.25) continue;
+        if (!isAvailable(el) || !blueOk(el, rc, cs)) continue;
+        all.add(el);
+        if (sg) strong.add(el);
+      }
+      const list = [...all], hasDesc = new Set();
+      for (const el of list) { let p = parentOf(el); while (p) { hasDesc.add(p); p = parentOf(p); } }
+      let kept = list.filter((el) => strong.has(el) || !hasDesc.has(el));
+      const ks = new Set(kept);
+      kept = kept.filter((el) => {
+        if (el.tagName === 'LABEL' && el.control && ks.has(el.control)) return false;
+        let p = parentOf(el);
+        while (p) { if (ks.has(p) && strong.has(p)) return false; p = parentOf(p); }
+        return true;
+      });
+      const items = kept.map((el) => { const r = el.getBoundingClientRect(); return { el, cand: true, x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height }; });
+      if (!items.length) return items;
+      const mw = median(items.map((i) => i.w)), mh = median(items.map((i) => i.h));
+      const S = median(items.map((i) => Math.max(i.w, i.h)));
+      const tags = new Set(kept.map((e) => e.tagName)), anySvg = kept.some((e) => e instanceof SVGElement);
+      for (const { el, rc } of near) {
+        if (all.has(el)) continue;
+        if (rc.width < mw * 0.65 || rc.width > mw * 1.35 || rc.height < mh * 0.65 || rc.height > mh * 1.35) continue;
+        if (!(tags.has(el.tagName) || (anySvg && el instanceof SVGElement))) continue;
+        const x = rc.left + rc.width / 2, y = rc.top + rc.height / 2;
+        if (items.some((i) => Math.hypot(i.x - x, i.y - y) < S * 0.4)) continue;
+        items.push({ el, cand: false, x, y, w: rc.width, h: rc.height });
+      }
+      return items;
+    }
+    function scanRegion(sels) {
+      const items = fastItems(sels) || genericRegion(sels);
+      lastStats.cands = items.filter((i) => i.cand).length;
+      return items;
+    }
+
+    const angDiff = (a, b) => { let d = Math.abs(a - b) % Math.PI; if (d > Math.PI / 2) d = Math.PI - d; return d; };
+    function pick(raw, N, P) {
+      const R = Math.PI / 180, items = [];
+      for (const it of raw) {
+        const S = Math.max(it.w, it.h) * 0.35, j = items.findIndex((o2) => Math.hypot(o2.x - it.x, o2.y - it.y) < S);
+        if (j < 0) items.push(it); else if (it.cand && !items[j].cand) items[j] = it;
+      }
+      const C = items.filter((i) => i.cand);
+      if (!C.length) return null;
+      const tol = Math.max(4, median(C.map((c) => Math.max(c.w, c.h))) * P.tol);
+      const order = (a, b) => (Math.abs(a.y - b.y) > tol ? a.y - b.y : a.x - b.x);
+      if (N <= 1) return [C.slice().sort(order)[0]];
+      const E = items;
+      if (E.length < 2 || E.length > 900) return null;
+      const phi = new Map();
+      for (const a of E) {
+        const ds = [];
+        for (const b of E) if (b !== a) ds.push({ b, d: Math.hypot(b.x - a.x, b.y - a.y) });
+        ds.sort((p, q) => p.d - q.d);
+        const near = ds[0].d;
+        let sc = 0, ss = 0, cnt = 0;
+        for (const q of ds) { if (q.d > near * P.vote || cnt >= 4) break; const th = Math.atan2(q.b.y - a.y, q.b.x - a.x); sc += Math.cos(2 * th); ss += Math.sin(2 * th); cnt++; }
+        let ang = 0.5 * Math.atan2(ss, sc);
+        if (cnt > 1 && Math.hypot(sc, ss) / cnt < 0.5) ang = Math.atan2(ds[0].b.y - a.y, ds[0].b.x - a.x);
+        phi.set(a, ang);
+      }
+      const cosA = Math.cos(P.ang * R);
+      const look = (a, sign) => {
+        const t = phi.get(a), ux = Math.cos(t) * sign, uy = Math.sin(t) * sign;
+        let best = null, bd = Infinity;
+        for (const b of E) {
+          if (b === a) continue;
+          const vx = b.x - a.x, vy = b.y - a.y, d = Math.hypot(vx, vy);
+          if (d >= bd || (vx * ux + vy * uy) / d < cosA) continue;
+          bd = d; best = b;
+        }
+        return best ? { b: best, d: bd } : null;
+      };
+      const side = new Map();
+      for (const a of E) side.set(a, [look(a, 1), look(a, -1)]);
+      const has = (a, b) => side.get(a).some((s) => s && s.b === b);
+      let id = 0;
+      for (const e of E) e.__id = id++;
+      const links = [], seen = new Set();
+      for (const a of E) for (const s of side.get(a)) {
+        if (!s || !has(s.b, a) || angDiff(phi.get(a), phi.get(s.b)) > P.cons * R) continue;
+        const k = Math.min(a.__id, s.b.__id) + ':' + Math.max(a.__id, s.b.__id);
+        if (seen.has(k)) continue;
+        seen.add(k); links.push({ a, b: s.b, d: s.d });
+      }
+      const m = median(links.map((e) => e.d)), adj = new Map();
+      for (const e of links) {
+        if (!(e.a.cand && e.b.cand && e.d <= P.span * m)) continue;
+        if (!adj.has(e.a)) adj.set(e.a, []);
+        if (!adj.has(e.b)) adj.set(e.b, []);
+        adj.get(e.a).push(e.b); adj.get(e.b).push(e.a);
+      }
+      const runs = [], used = new Set();
+      for (const s of C) {
+        const nb = adj.get(s);
+        if (!nb || nb.length !== 1 || used.has(s)) continue;
+        const run = [s]; used.add(s);
+        let prev = s, cur = nb[0];
+        while (cur) { run.push(cur); used.add(cur); const nx = (adj.get(cur) || []).filter((x) => x !== prev); prev = cur; cur = nx.length === 1 ? nx[0] : null; }
+        if (order(run[0], run[run.length - 1]) > 0) run.reverse();
+        if (run.length >= N) runs.push(run);
+      }
+      if (!runs.length) return null;
+      runs.sort((p, q) => (p.length - q.length) || order(p[0], q[0]));
+      const best = runs[0];
+      return best.length === N + 1 ? best : best.slice(0, N);
+    }
+    const findGroup = (sels, N) => { const items = scanRegion(sels); return items.some((i) => i.cand) ? pick(items, N, PK) : null; };
+
+    function press(el, x, y) {
+      const base = { bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y, screenX: x, screenY: y, button: 0 };
+      const P = typeof PointerEvent === 'function' ? PointerEvent : MouseEvent;
+      const ptr = { pointerId: 1, pointerType: 'mouse', isPrimary: true }, hv = { ...base, buttons: 0 };
+      el.dispatchEvent(new P('pointerover', { ...hv, ...ptr }));
+      el.dispatchEvent(new P('pointerenter', { ...hv, ...ptr, bubbles: false }));
+      el.dispatchEvent(new MouseEvent('mouseover', hv));
+      el.dispatchEvent(new MouseEvent('mouseenter', { ...hv, bubbles: false }));
+      el.dispatchEvent(new P('pointermove', { ...hv, ...ptr }));
+      el.dispatchEvent(new MouseEvent('mousemove', hv));
+      el.dispatchEvent(new P('pointerdown', { ...base, ...ptr, buttons: 1 }));
+      el.dispatchEvent(new MouseEvent('mousedown', { ...base, buttons: 1 }));
+      el.dispatchEvent(new P('pointerup', { ...base, ...ptr, buttons: 0 }));
+      el.dispatchEvent(new MouseEvent('mouseup', { ...base, buttons: 0 }));
+      el.dispatchEvent(new MouseEvent('click', { ...base, buttons: 0, detail: 1 }));
+    }
+    const pressCenter = (el) => { const r = el.getBoundingClientRect(); press(el, r.left + r.width / 2, r.top + r.height / 2); };
+
+    function settle(quiet, max) {
+      return new Promise((res) => {
+        let fin = false, t = 0;
+        const done2 = () => { if (fin) return; fin = true; clearTimeout(t); m.disconnect(); res(); };
+        const m = new MutationObserver(() => { clearTimeout(t); t = setTimeout(done2, quiet); });
+        m.observe(document.documentElement, { subtree: true, childList: true, attributes: true, attributeFilter: ['class', 'data-statuses', 'aria-checked', 'aria-pressed', 'fill'] });
+        t = setTimeout(done2, quiet); setTimeout(done2, max);
+      });
+    }
+    async function waitAnimations(els, cap) {
+      const end = performance.now() + cap;
+      let waited = false;
+      for (;;) {
+        const pending = [];
+        for (const el of els) {
+          let n = el;
+          for (let i = 0; i < 4 && n; i++) {
+            try {
+              for (const a of n.getAnimations()) {
+                if (a.playState !== 'running') continue;
+                const it = a.effect && a.effect.getComputedTiming ? a.effect.getComputedTiming().iterations : 1;
+                if (it !== Infinity) pending.push(a.finished.catch(() => {}));
+              }
+            } catch (_) {}
+            n = n.parentElement;
+          }
+        }
+        if (!pending.length || performance.now() >= end) return waited;
+        waited = true;
+        await Promise.race([Promise.all(pending), sleep(Math.max(0, end - performance.now()))]);
+      }
+    }
+    function sig(el) {
+      let s = (el.getAttribute('class') || '') + '|' + (el.getAttribute('data-statuses') || '') + '|' + (el.getAttribute('aria-checked') || '') + (el.getAttribute('aria-pressed') || '') + (el.getAttribute('aria-selected') || '') + '|' + (el.checked ? 1 : 0) + '|' + el.childElementCount;
+      try { const cs = getComputedStyle(el); s += '|' + cs.backgroundColor + cs.fill + cs.stroke + cs.color + cs.borderColor; } catch (_) {}
+      return s;
+    }
+    function quickFind(t) {
+      const vs = viewRects();
+      if (!vs.length) return null;
+      let best = null, bd = Infinity;
+      for (const it of scanRegion(vs)) { if (!it.cand) continue; const d = Math.hypot(it.x - t.x, it.y - t.y); if (d < bd) { bd = d; best = it; } }
+      return best && bd <= Math.max(10, t.S * 0.7) ? best.el : null;
+    }
+    const isNativeCheck = (el) => el.tagName === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio');
+
+    function makeTargets(items) {
+      return items.map((it) => {
+        const el = it.el, tag = el.tagName, role = el.getAttribute('role');
+        return { el, x: it.x, y: it.y, pgx: it.x + window.scrollX, pgy: it.y + window.scrollY, S: Math.max(it.w, it.h), again: false, before: sig(el), after: null,
+          risky: tag === 'BUTTON' || tag === 'A' || (tag === 'INPUT' && /button|submit|reset/.test(el.type)) || role === 'button' || role === 'link' };
+      });
+    }
+    function fireTarget(t) {
+      if (!t.el.isConnected) { const f = quickFind(t); if (!f) return; t.el = f; }
+      if (t.again && !isAvailable(t.el)) return;
+      const r = t.el.getBoundingClientRect();
+      try { press(t.el, r.left + r.width / 2, r.top + r.height / 2); } catch (_) {}
+    }
+    async function verifySelect(T, my, ctl) {
+      const lost = () => T.filter((t) => {
+        if (t.risky) return false;
+        if (t.el.isConnected && t.el.matches(SEAT)) return !selectedNow(t);
+        if (!t.el.isConnected) { const f = quickFind(t); if (!f) return false; t.el = f; return sig(f) === t.before; }
+        return sig(t.el) === t.before && isAvailable(t.el);
+      });
+      const allNative = T.every((t) => isNativeCheck(t.el));
+      if (!allNative) await settle(22, 140);
+      if (my !== epoch || ctl.reserved) return;
+      let retry = lost();
+      for (let round = 0; round < 3 && retry.length; round++) {
+        if (!allNative && round === 0) { await settle(70, 200); if (my !== epoch || ctl.reserved) return; retry = lost(); if (!retry.length) return; }
+        retry.forEach((t) => { t.again = true; if (t.el.isConnected) t.before = sig(t.el); fireTarget(t); });
+        if (!allNative) await settle(round ? 80 : 40, 180);
+        if (my !== epoch || ctl.reserved) return;
+        retry = lost();
+      }
+    }
+
+    function isSelectedLike(el) {
+      if (el.tagName === 'INPUT' && el.checked) return true;
+      for (const a of ['aria-checked', 'aria-pressed', 'aria-selected']) if (el.getAttribute(a) === 'true') return true;
+      if (/\b(selected|checked|chosen|picked)\b/i.test((el.getAttribute('class') || '') + ' ' + (el.getAttribute('data-statuses') || ''))) return true;
+      try {
+        const rc = el.getBoundingClientRect();
+        if (rc.width > 64 || rc.height > 64 || !seatLike(el, rc, getComputedStyle(el))) return false;
+        const c = paint(el, 0);
+        if (!c) return false;
+        const { h: hh, s: ss } = toHsl(c);
+        return ss >= 0.35 && hh >= 85 && hh <= 175;
+      } catch (_) { return false; }
+    }
+    function looksAvailable(el) {
+      try {
+        if (el.matches(SEAT)) return seatAvail(el);
+        const cs = getComputedStyle(el), rc = el.getBoundingClientRect();
+        const clickable = el.matches(STRONG) || el.matches(WEAK) || cs.cursor === 'pointer';
+        return clickable && isAvailable(el) && !isSelectedLike(el) && blueOk(el, rc, cs);
+      } catch (_) { return false; }
+    }
+    function findAnyAt(t) {
+      const x = t.pgx - window.scrollX, y = t.pgy - window.scrollY;
+      for (const el of document.elementsFromPoint(x, y)) {
+        if (el.closest && el.closest('[data-carter]')) continue;
+        const r = el.getBoundingClientRect(), sz = Math.max(r.width, r.height);
+        if (sz < t.S * 0.6 || sz > t.S * 1.6) continue;
+        if (Math.hypot(r.left + r.width / 2 - x, r.top + r.height / 2 - y) > Math.max(10, t.S * 0.7)) continue;
+        return el;
+      }
+      return null;
+    }
+    function seatState(t) {
+      const el = findAnyAt(t);
+      if (!el) return 'gone';
+      if (looksAvailable(el) || sig(el) === t.before) return 'released';
+      if (isSelectedLike(el) || (t.after && sig(el) === t.after)) return 'selected';
+      return 'gone';
+    }
+    const SEL_RE = /\b(is-selected|selected)\b/i;
+    function seatSelectedFast(el) { return SEL_RE.test((el.getAttribute('class') || '') + ' ' + (el.getAttribute('data-statuses') || '')); }
+    function selectedNow(t) {
+      const el = t.el.isConnected ? t.el : findAnyAt(t);
+      if (!el) return false;
+      if (el.matches(SEAT)) return seatSelectedFast(el);
+      return isSelectedLike(el) || (!!t.before && sig(el) !== t.before);
+    }
+    async function captureAfter(T) {
+      await settle(30, 200);
+      for (const t of T) { try { const el = findAnyAt(t); t.after = el ? sig(el) : null; } catch (_) {} }
+    }
+    function countSelected(vs) {
+      const hit = (rc) => vs.some((q) => { const cx2 = rc.left + rc.width / 2, cy2 = rc.top + rc.height / 2; return cx2 >= q.l && cx2 <= q.r && cy2 >= q.t && cy2 <= q.b; });
+      const out = [];
+      const pool = document.querySelector(SEAT) ? document.querySelectorAll(SELECTED_Q) : walk(document);
+      for (const el of pool) {
+        if (el.hasAttribute('data-carter')) continue;
+        const rc = el.getBoundingClientRect();
+        if (rc.width <= 0 || rc.height <= 0 || rc.width > 64 || rc.height > 64 || !hit(rc)) continue;
+        if (!isSelectedLike(el)) continue;
+        const x = rc.left + rc.width / 2, y = rc.top + rc.height / 2;
+        if (out.some((o2) => Math.hypot(o2.x - x, o2.y - y) < Math.max(rc.width, rc.height) * 0.5)) continue;
+        out.push({ el, x, y, w: rc.width, h: rc.height });
+      }
+      return out;
+    }
+
+    function commitSelect() {
+      if (!pend || st.mode !== 'select' || !engineOn()) return;
+      pend = false;
+      const my = epoch, t0 = performance.now();
+      let items = [];
+      try {
+        const vs = viewRects();
+        if (vs.length) items = scanRegion(vs).filter((i) => i.cand && !pickedKeys.has(keyOf(i.x, i.y)));
+      } catch (_) {}
+      if (!items.length) { clearBoxes(); log({ selection: 'empty', why: 'no seats under the box' }); return; }
+      items.forEach((i) => pickedKeys.add(keyOf(i.x, i.y)));
+      const T = makeTargets(items);
+      lastT = T;
+      orphanTries = 0;
+      phase = 'select'; done = true; armed = false;
+      captureAfter(T);
+      for (const t of T) fireTarget(t);
+      log({ selected: T.length, ms: Math.round(performance.now() - t0), mode: 'select+' });
+      flashBoxes('box sel');
+      const ctl = { reserved: false };
+      verifySelect(T, my, ctl);
+      reserveFast(my, ctl, t0);
+    }
+    function flashBoxes(c) {
+      boxEls.forEach((b) => { b.className = c; void b.offsetWidth; b.className = c + ' flash'; setTimeout(() => { b.className = c; }, 550); });
+    }
+
+    let mo = null, timer = null, schedT = 0, lastScan = 0, retryT = 0, lastMut = 0;
+    function startWatch() {
+      stopWatch();
+      if (!armed || !engineOn()) return;
+      mo = new MutationObserver(() => { lastMut = performance.now(); dirty = true; sched(); });
+      mo.observe(document.documentElement, { subtree: true, childList: true, attributes: true, attributeFilter: ['class', 'data-statuses', 'fill'] });
+      timer = setInterval(() => { if (dirty || performance.now() - lastScan > 400) scan(); }, 50);
+    }
+    function stopWatch() { if (mo) { mo.disconnect(); mo = null; } if (timer) { clearInterval(timer); timer = null; } }
+    function sched() { if (schedT) return; schedT = setTimeout(() => { schedT = 0; scan(); }, 0); }
+
+    async function scan() {
+      if (st.mode === 'select') return;
+      const need = st.qty;
+      if (!armed || done || scanning || !engineOn() || !rects.length) return;
+      const now = performance.now();
+      if (held || now - lastInput < 60) { if (!retryT) retryT = setTimeout(() => { retryT = 0; scan(); }, 40); return; }
+      if (now - lastScan < 10) { if (!retryT) retryT = setTimeout(() => { retryT = 0; scan(); }, 12); return; }
+      lastScan = now; dirty = false;
+      const vs = viewRects();
+      if (!vs.length) return;
+      let group = null;
+      try { group = findGroup(vs, need); } catch (_) { return; }
+      if (!group) return;
+
+      const t0 = performance.now(), my = epoch;
+      scanning = true; armed = false; stopWatch(); phase = 'select';
+      log({ found: group.length, need });
+      let fresh = group;
+      if (performance.now() - lastMut < 60) {
+        await settle(4, 24);
+        if (my !== epoch) { scanning = false; return; }
+        fresh = null;
+        try { const v2 = viewRects(); fresh = v2.length ? findGroup(v2, need) : null; } catch (_) {}
+        if (!fresh) { scanning = false; armed = true; phase = 'scan'; dirty = true; startWatch(); return; }
+      }
+      if (!fresh[0].el.matches(SEAT) && await waitAnimations(fresh.map((i) => i.el), 250)) {
+        await Promise.race([new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))), sleep(60)]);
+      }
+      if (my !== epoch) { scanning = false; return; }
+      if (st.mode === 'add') { runAdd(fresh, my, t0); return; }
+
+      let already = [];
+      try { already = countSelected(viewRects()); } catch (_) {}
+      if (already.length >= st.qty) {
+        lastT = makeTargets(already).map((t) => Object.assign(t, { before: null, after: sig(t.el) }));
+        log({ selected: 'already', n: already.length });
+        scanning = false; done = true;
+        reserveFast(my, { reserved: false }, t0);
+        return;
+      }
+      const T = makeTargets(fresh);
+      lastT = T;
+      orphanTries = 0;
+      captureAfter(T);
+      for (const t of T) fireTarget(t);
+      log({ selected: T.length, ms: Math.round(performance.now() - t0) });
+      scanning = false; done = true;
+      flashBoxes('box');
+      const ctl = { reserved: false };
+      verifySelect(T, my, ctl);
+      reserveFast(my, ctl, t0);
+    }
+
+    async function runAdd(group, my, t0) {
+      scanning = false; done = true;
+      const T = makeTargets(group);
+      lastT = T;
+      orphanTries = 0;
+      flashBoxes('box gold');
+      for (let i = 0; i < T.length; i++) {
+        if (my !== epoch) return;
+        fireTarget(T[i]);
+        log({ add: 'seat', n: i + 1, of: T.length });
+        if (i < T.length - 1) await sleep(ADD_GAP);
+      }
+      if (my !== epoch) return;
+      log({ selected: T.length, ms: Math.round(performance.now() - t0), mode: 'add+' });
+      const ctl = { reserved: false };
+      verifySelect(T, my, ctl);
+      reserveFast(my, ctl, t0);
+    }
+
+    const RES_EXACT = /^(reserve( now)?|reserve (seats?|tickets?)|reserve selected( seats?| tickets?)?)$/i;
+    function findReserve() {
+      const f = fastReserve();
+      if (f) return f;
+      let best = null, bs = 0;
+      for (const el of document.querySelectorAll('button,[role=button],a,input[type=submit],input[type=button],[data-testid*="reserve" i],[data-bdd*="reserve" i]')) {
+        if (el.closest('[data-carter]')) continue;
+        const txt = (el.innerText || el.textContent || el.value || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+        let score = 0;
+        if (RES_EXACT.test(txt)) score = 3;
+        else if (/\breserve\b/i.test(txt) && txt.length < 40) score = 2;
+        else if (/reserve/i.test((el.getAttribute('data-testid') || '') + (el.getAttribute('data-bdd') || ''))) score = 1;
+        if (score > bs && visible(el)) { best = el; bs = score; }
+      }
+      return best;
+    }
+    const enabled = (el) => !el.disabled && el.getAttribute('aria-disabled') !== 'true' && !/\bdisabled\b/i.test(el.getAttribute('class') || '');
+    async function reserveFast(my, ctl, t0) {
+      const end = performance.now() + 6000;
+      let b = null, sawDisabled = false, i = 0, fixes = 0, nextFix = performance.now() + 250, progress = '';
+      while (performance.now() < end) {
+        if (my !== epoch) return;
+        if (!b || !b.isConnected) b = findReserve();
+        const total = lastT.length;
+        const missing = lastT.filter((t) => !selectedNow(t));
+        progress = (total - missing.length) + '/' + total;
+        if (b && enabled(b) && !missing.length) {
+          ctl.reserved = true; phase = 'reserve'; reserveAt = performance.now();
+          markReserved();
+          try { pressCenter(b); } catch (_) {}
+          log({ reserve: 'clicked', seats: total, ms: Math.round(performance.now() - t0) });
+          return;
+        }
+        const now = performance.now();
+        if (missing.length && fixes < 6 && now >= nextFix) {
+          fixes++; nextFix = now + 250;
+          missing.forEach((t) => { if (t.risky) return; t.again = true; fireTarget(t); });
+        }
+        sawDisabled = sawDisabled || !!b;
+        if (++i < 80) await yieldNow(); else await sleep(8);
+      }
+      phase = 'done';
+      const missingEnd = lastT.filter((t) => !selectedNow(t));
+      if (missingEnd.length) log({ reserve: 'skipped', why: 'only ' + progress + ' seats selected' });
+      else log({ reserve: sawDisabled ? 'button not ready' : 'button not found' });
+    }
+
+    const ORPHAN = /single seat|one seat|leav(e|ing) (a |1 )?(single |one )?seat|seats?.{0,25}(left|leaving) (open|empty|alone)|orphan/i;
+    function fixOrphan() {
+      if (fixing) return;
+      fixing = true;
+      const my = epoch;
+      setTimeout(async () => {
+        try {
+          if (my !== epoch || !rects.length) return;
+          if (++orphanTries > 3) { orphanTries = 0; log({ orphan: 'gave up' }); judgeAfterDialog(true); return; }
+          const vs = viewRects();
+          if (!vs.length) return;
+          await settle(30, 200);
+          if (my !== epoch) return;
+          const sel = countSelected(vs);
+          const refs = sel.length ? sel : lastT.map((t) => ({ x: t.pgx - window.scrollX, y: t.pgy - window.scrollY, w: t.S, h: t.S }));
+          if (!refs.length) return;
+          const chosen = new Set(sel.map((s) => s.el));
+          const items = scanRegion(vs).filter((i) => i.cand && !chosen.has(i.el));
+          let best = null, bd = Infinity;
+          for (const it of items) for (const r of refs) {
+            const d = Math.hypot(it.x - r.x, it.y - r.y);
+            if (d < bd) { bd = d; best = it; }
+          }
+          const S = median(refs.map((r) => Math.max(r.w, r.h)));
+          if (!best || bd > S * 2.6) { log({ orphan: 'no seat found' }); judgeAfterDialog(true); return; }
+          const T = makeTargets([best]);
+          captureAfter(T);
+          fireTarget(T[0]);
+          lastT = lastT.concat(T);
+          log({ selected: 'extra', why: 'single seat left open', n: lastT.length });
+          await verifySelect(T, my, { reserved: false });
+          if (my !== epoch) return;
+          phase = 'reserve'; reserveAt = performance.now();
+          reserveFast(my, { reserved: false }, performance.now());
+        } finally { fixing = false; }
+      }, 250);
+    }
+
+    const DLG = '[role=dialog],[role=alertdialog],[aria-modal="true"],dialog[open],[class*="modal" i],[class*="dialog" i],[class*="popup" i],[class*="overlay" i],[data-testid*="modal" i],[data-testid*="dialog" i],[data-testid*="alert" i]';
+    const OK_TIERS = [/^agree\s*(&|and)\s*continue$/, /^continue$/, /^agree$/, /^accept$/, /^ok(ay)?$/, /^got it$/, /^confirm$/, /^yes(,.*)?$/, /^submit$/, /^proceed$/, /^understood$|^i understand$/, /^try again$|^retry$/, /^close$|^dismiss$/];
+    const LOOSE = [/agree/, /continue/, /\bok\b/, /accept/, /confirm/, /submit/, /close|dismiss/];
+    const NO = /^(cancel|no|no thanks|not now|back|go back|decline|exit|leave|x|\u00d7)$/;
+    const ERR = /(went wrong|not available|unavailable|no longer available|error|failed|unable to|expired)/i;
+    const norm = (s) => s.replace(/&amp;/g, '&').replace(/\s+/g, ' ').trim().toLowerCase();
+    const clickedAt = new WeakMap();
+    function findDialogs() {
+      const out = [];
+      for (const d of document.querySelectorAll(DLG)) {
+        if (d.closest('[data-carter]') || !visible(d)) continue;
+        const r = d.getBoundingClientRect();
+        if (r.width < 120 || r.height < 60) continue;
+        const aria = d.matches('[role=dialog],[role=alertdialog],[aria-modal="true"],dialog[open]');
+        if (!aria) { const cs = getComputedStyle(d); if (!/fixed|absolute|sticky/.test(cs.position)) continue; }
+        const btns = [];
+        for (const b of d.querySelectorAll('button,[role=button],a[href],input[type=button],input[type=submit]')) {
+          if (!visible(b)) continue;
+          const text = norm(b.innerText || b.textContent || b.value || '');
+          const label = norm(b.getAttribute('aria-label') || '');
+          btns.push({ el: b, text: text || label, icon: !text && /close|dismiss/.test(label) });
+        }
+        if (btns.length) out.push({ el: d, btns, aria, text: (d.innerText || '').slice(0, 500) });
+      }
+      return out;
+    }
+    function chooseButton(btns, allowIcon, allowSingle) {
+      let best = null, bi = 1e9;
+      for (const b of btns) {
+        if (NO.test(b.text) || !enabled(b.el)) continue;
+        let i = OK_TIERS.findIndex((re) => re.test(b.text));
+        if (i < 0) { const j = LOOSE.findIndex((re) => re.test(b.text)); if (j >= 0) i = OK_TIERS.length + j; }
+        if (i < 0 && b.icon && allowIcon) i = OK_TIERS.length + LOOSE.length;
+        if (i < 0 && allowSingle && btns.filter((x) => !NO.test(x.text)).length === 1 && b.text) i = OK_TIERS.length + LOOSE.length + 1;
+        if (i >= 0 && i < bi) { bi = i; best = b; }
+      }
+      return best;
+    }
+    function handleDialogs() {
+      if (!engineOn() || !rects.length) return;
+      for (const d of findDialogs()) {
+        const isErr = ERR.test(d.text);
+        const c = chooseButton(d.btns, isErr, d.aria);
+        if (!c) continue;
+        const last = clickedAt.get(c.el) || 0;
+        if (performance.now() - last < 700) continue;
+        clickedAt.set(c.el, performance.now());
+        try { pressCenter(c.el); } catch (_) {}
+        log({ dialog: 'cleared', clicked: c.text || 'close', text: norm(d.text).slice(0, 44) });
+        if (phase === 'reserve' || phase === 'done') {
+          if (ORPHAN.test(d.text)) fixOrphan(); else judgeAfterDialog(isErr);
+        }
+        return;
+      }
+    }
+    function judgeAfterDialog(isErr) {
+      const my = epoch;
+      setTimeout(async () => {
+        if (my !== epoch || !(phase === 'reserve' || phase === 'done') || !rects.length) return;
+        let states = [];
+        try { states = lastT.map(seatState); } catch (_) {}
+        const n = states.length, kept = states.filter((x) => x === 'selected').length;
+        if (n && kept === n) {
+          if (isErr) {
+            attempts++;
+            log({ retry: attempts, why: 'same seats', seats: n });
+            phase = 'reserve'; reserveAt = performance.now();
+            reserveFast(my, { reserved: false }, performance.now());
+          } else log({ waiting: 'checkout', note: 'confirmation accepted' });
+          return;
+        }
+        if (!n) { if (isErr) rearm('dialog'); return; }
+        for (let i = 0; i < lastT.length; i++) {
+          if (states[i] !== 'selected') continue;
+          const el = findAnyAt(lastT[i]);
+          if (el) { try { pressCenter(el); } catch (_) {} }
+        }
+        if (kept) await settle(20, 160);
+        if (my !== epoch) return;
+        rearm('seats released');
+      }, 250);
+    }
+    let dmo = null, dTimer = null;
+    function startDialogWatch() {
+      stopDialogWatch();
+      dmo = new MutationObserver(() => handleDialogs());
+      dmo.observe(document.documentElement, { subtree: true, childList: true });
+      dTimer = setInterval(handleDialogs, 80);
+    }
+    function stopDialogWatch() { if (dmo) { dmo.disconnect(); dmo = null; } if (dTimer) { clearInterval(dTimer); dTimer = null; } }
+
+    function rearm(why) {
+      if (st.mode === 'select') { log({ released: why }); return; }
+      if (!rects.length || !engineOn()) return;
+      epoch++; attempts++;
+      orphanTries = 0;
+      armed = true; done = false; scanning = false; phase = 'scan'; dirty = true;
+      boxEls.forEach((b) => { b.className = tone() + ' armed'; });
+      log({ retry: attempts, why });
+      startWatch();
+      scan();
+    }
+
+    setInterval(() => {
+      if (blocked()) { onBlockedPage(); return; }
+      if (suspended) { suspended = false; announced = false; }
+    }, 250);
+    setInterval(() => {
+      if (blocked() || !st.on || !rects.length) return;
+      if (phase === 'scan' && armed) log({ scan: { boxes: rects.length, seats: lastStats.cands, need: st.qty } });
+      else if (phase === 'reserve') {
+        const sec = Math.round((performance.now() - reserveAt) / 1000);
+        log({ waiting: 'checkout', s: sec });
+      }
+    }, 2000);
+
+    function setPower(v) {
+      st.on = v; save();
+      log({ power: v ? 'on' : 'off' });
+      if (!v) { clearBoxes(); dropSelect(); } else { primeAudio(); phase = 'idle'; }
+      if (ui) ui.render();
+    }
+    function setMode(v) {
+      st.mode = v;
+      if (v !== 'smart') st.multi = false;
+      save();
+      clearBoxes(); dropSelect();
+      log({ mode: v === 'select' ? 'select+' : v === 'add' ? 'add+' : 'smart' });
+      if (ui) ui.render();
+    }
+    function setQty(n) { st.qty = n; save(); log({ quantity: n }); if (ui) ui.render(); }
+    function setMulti(v) {
+      if (st.mode !== 'smart') return;
+      st.multi = v; save(); log({ type: v ? 'multi' : 'single' }); if (ui) ui.render();
+    }
+    function resetSelections() {
+      clearBoxes(); dropSelect();
+      try { sessionStorage.removeItem(RES_KEY); } catch (_) {}
+      log({ selections: 'cleared' });
+    }
+
+    api.cPower = () => setPower(!st.on);
+    api.cMode = () => setMode(st.mode === 'select' ? 'smart' : st.mode === 'smart' ? 'add' : 'select');
+    api.cQty = () => setQty(st.qty >= 10 ? 1 : st.qty + 1);
+    api.cType = () => { if (st.mode === 'smart') setMulti(!st.multi); };
+    api.cReset = resetSelections;
+
+    if (blocked()) onBlockedPage();
+  })();
+
+  (function tixgrabEngine() {
+    const RES_KEY = 'tixgrab_reserved';
+    const IGNORE = /queue|checkout|authori[sz]ation|log-?in|sign-?in|payment|captcha|waiting-?room/i;
+    const DONE = /checkout|authori[sz]ation/i;
+    const HARD_CAP = 8;
+    const ignored = () => IGNORE.test(location.href);
+    const engineOn = () => st.tgOn && !ignored();
+
+    let lastSeatAt = 0;
+    function tone(delay, freq, dur, vol, type) {
+      if (!st.sound) return;
+      primeAudio();
+      if (!audio) return;
+      const t = audio.currentTime + 0.005 + delay;
+      const o = audio.createOscillator(), g = audio.createGain();
+      o.type = type || 'triangle';
+      o.frequency.setValueAtTime(freq, t);
+      g.gain.setValueAtTime(vol, t);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      o.connect(g); g.connect(audio.destination);
+      o.start(t); o.stop(t + dur + 0.02);
+    }
+    const TICK = { seat: [1900, 0.035, 0.3], reserve: [1250, 0.07, 0.42] };
+    const tick = (delay, spec) => tone(delay, spec[0], spec[1], spec[2]);
+    function seatTick() {
+      if (!st.sound) return;
+      primeAudio();
+      if (!audio) return;
+      const now = audio.currentTime, at = Math.max(now, lastSeatAt + 0.045);
+      lastSeatAt = at;
+      tick(at - now, TICK.seat);
+    }
+    function chime() {
+      [[1568, 0], [1976, 0.1], [2349, 0.2], [3136, 0.32]].forEach(([f, d]) => tone(d, f, 0.28, 0.22, 'sine'));
+      tone(0.32, 4698, 0.3, 0.07, 'sine');
+    }
+    function errorSound() {
+      tone(0, 392, 0.14, 0.26, 'square');
+      tone(0.15, 311, 0.14, 0.26, 'square');
+      tone(0.3, 233, 0.3, 0.28, 'square');
+    }
+
+    function markReserved() {
+      const t = String(Date.now());
+      try { sessionStorage.setItem(RES_KEY, t); } catch (_) {}
+      try { if (!window.name || window.name.startsWith('tixgrab_')) window.name = 'tixgrab_' + t; } catch (_) {}
+    }
+    function takeReservedFlag() {
+      let t = 0;
+      try { t = +sessionStorage.getItem(RES_KEY) || 0; } catch (_) {}
+      if (!t) { const m = /^tixgrab_(\d+)$/.exec(window.name || ''); if (m) t = +m[1]; }
+      try { sessionStorage.removeItem(RES_KEY); } catch (_) {}
+      if (/^tixgrab_\d+$/.test(window.name || '')) { try { window.name = ''; } catch (_) {} }
+      return t && Date.now() - t < 10 * 60 * 1000;
+    }
+
+    let suspended = false, announced = false;
+    function onIgnored() {
+      if (!suspended) {
+        suspended = true;
+        epoch++; stage = 'idle'; stopDialogs();
+      }
+      if (!announced && DONE.test(location.href) && takeReservedFlag()) {
+        announced = true;
+        log({ done: 'reserved', page: 'checkout' });
+        chime();
+      }
+    }
+
+    let epoch = 0, stage = 'idle', ctx = null, siteLimit = 0, cutWait = false, orphanTries = 0, swallowUntil = 0, errorAt = 0;
+
+    const STRONG = 'input[type=checkbox],input[type=radio],input[type=button],input[type=submit],input[type=reset],button,summary,a[href],[role=checkbox],[role=radio],[role=button],[role=switch],[role=menuitemcheckbox],[role=menuitemradio],[role=option],[role=tab],[role=link],[aria-checked],[aria-pressed]';
+    const WEAK = 'label,[data-seat],[data-seat-id],[data-seatid],[class*="seat" i],[onclick]';
+    const TAKEN = /\b(selected|sold|taken|unavailable|disabled|occupied|reserved|booked|checked)\b/i;
+    const NATIVE = /^(INPUT|BUTTON|A|SELECT|SUMMARY|LABEL|TEXTAREA)$/;
+
+    function isAvailable(el) {
+      if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+      if (el.tagName === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio') && el.checked) return false;
+      for (const a of ['aria-checked', 'aria-pressed', 'aria-selected']) if (el.getAttribute(a) === 'true') return false;
+      const cls = el.getAttribute('class');
+      return !(cls && TAKEN.test(cls));
+    }
+    const parseRGB = (v) => { const m = /rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[,\s/]+([\d.]+))?/.exec(v || ''); return m ? { r: +m[1], g: +m[2], b: +m[3], a: m[4] === undefined ? 1 : +m[4] } : null; };
+    function toHsl({ r, g, b }) {
+      r /= 255; g /= 255; b /= 255;
+      const mx = Math.max(r, g, b), mn = Math.min(r, g, b), l = (mx + mn) / 2, d = mx - mn;
+      let hh = 0, ss = 0;
+      if (d) { ss = d / (1 - Math.abs(2 * l - 1)); hh = mx === r ? ((g - b) / d) % 6 : mx === g ? (b - r) / d + 2 : (r - g) / d + 4; hh *= 60; if (hh < 0) hh += 360; }
+      return { h: hh, s: ss, l };
+    }
+    function paint(el, d) {
+      const cs = getComputedStyle(el), svg = el instanceof SVGElement, container = svg && /^(g|use|svg|a)$/i.test(el.tagName);
+      if (!container) {
+        const c = svg ? (parseRGB(cs.fill) || parseRGB(cs.stroke)) : parseRGB(cs.backgroundColor);
+        if (c && c.a >= 0.1) return c;
+      }
+      if (d < 2) for (const k of el.children) { const r = paint(k, d + 1); if (r) return r; }
+      if (container) { const c = parseRGB(cs.fill); if (c && c.a >= 0.1) return c; }
+      return null;
+    }
+    function sameKind(a, b) {
+      if (!a && !b) return true;
+      if (!a || !b) return false;
+      const x = toHsl(a), y = toHsl(b);
+      const hd = Math.min(Math.abs(x.h - y.h), 360 - Math.abs(x.h - y.h));
+      const chromatic = x.s > 0.15 && y.s > 0.15;
+      return Math.abs(x.l - y.l) <= 0.22 && Math.abs(x.s - y.s) <= 0.3 && (!chromatic || hd <= 22);
+    }
+    function isSelectedLike(el) {
+      if (el.tagName === 'INPUT' && el.checked) return true;
+      for (const a of ['aria-checked', 'aria-pressed', 'aria-selected']) if (el.getAttribute(a) === 'true') return true;
+      if (/\b(selected|checked|chosen|picked)\b/i.test((el.getAttribute('class') || '') + ' ' + (el.getAttribute('data-statuses') || ''))) return true;
+      if (el.matches && el.matches(SEAT)) return false;
+      try {
+        const rc = el.getBoundingClientRect();
+        if (rc.width > 90 || rc.height > 90) return false;
+        const c = paint(el, 0);
+        if (!c) return false;
+        const { h: hh, s: ss } = toHsl(c);
+        return ss >= 0.35 && hh >= 85 && hh <= 175;
+      } catch (_) { return false; }
+    }
+    function sig(el) {
+      let s = (el.getAttribute('class') || '') + '|' + (el.getAttribute('data-statuses') || '') + '|' + (el.getAttribute('aria-checked') || '') + (el.getAttribute('aria-pressed') || '') + (el.getAttribute('aria-selected') || '') + '|' + (el.checked ? 1 : 0) + '|' + el.childElementCount;
+      try { const cs = getComputedStyle(el); s += '|' + cs.backgroundColor + cs.fill + cs.stroke + cs.color + cs.borderColor; } catch (_) {}
+      return s;
+    }
+
+    function seedAt(x, y) {
+      const stack = document.elementsFromPoint(x, y);
+      for (const el of stack) {
+        if (el.hasAttribute && el.hasAttribute('data-carter')) return null;
+        const s = el.closest ? el.closest(SEAT) : null;
+        if (s) return seatAvail(s) ? s : null;
+      }
+      for (const el of stack) {
+        if (el === document.documentElement || el === document.body) continue;
+        const rc = el.getBoundingClientRect();
+        if (rc.width < 4 || rc.height < 4 || rc.width > 90 || rc.height > 90) continue;
+        const cs = getComputedStyle(el);
+        if (cs.pointerEvents === 'none' || cs.visibility === 'hidden') continue;
+        if (!(el.matches(STRONG) || el.matches(WEAK) || cs.cursor === 'pointer')) continue;
+        if (!isAvailable(el) || isSelectedLike(el)) return null;
+        let top = el, p = parentOf(el);
+        while (p && p !== document.body) {
+          const r2 = p.getBoundingClientRect();
+          if (r2.width > 90 || r2.height > 90) break;
+          const c2 = getComputedStyle(p);
+          if (!(c2.cursor === 'pointer' || p.matches(STRONG) || p.matches(WEAK))) break;
+          top = p; p = parentOf(p);
+        }
+        return top;
+      }
+      return null;
+    }
+
+    function fastRow(seedEl) {
+      const g = seedEl.parentNode, items = [];
+      if (!g || !g.children) return items;
+      for (const el of g.children) {
+        if (!el.matches || !el.matches(SEAT)) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) continue;
+        items.push({ el, cand: seatAvail(el), x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height, color: null });
+      }
+      return items;
+    }
+
+    function scanRoot(seedEl, R) {
+      if (seedEl.getRootNode() !== document) return document;
+      for (let p = seedEl.parentElement; p && p !== document.body && p !== document.documentElement; p = p.parentElement) {
+        const r = p.getBoundingClientRect();
+        if (r.left <= R.l && r.top <= R.t && r.right >= R.r && r.bottom >= R.b) return p;
+      }
+      return document;
+    }
+    function scanSeats(R, S, root) {
+      const lo = S * 0.5, hi = S * 1.7;
+      const near = [], all = new Set(), strong = new Set();
+      for (const el of walk(root || document)) {
+        if (el.hasAttribute('data-carter')) continue;
+        const rc = el.getBoundingClientRect();
+        if (rc.width < lo || rc.height < lo || rc.width > hi || rc.height > hi) continue;
+        if (rc.right < R.l || rc.left > R.r || rc.bottom < R.t || rc.top > R.b) continue;
+        near.push({ el, rc });
+        const tag = el.tagName;
+        if (tag === 'HTML' || tag === 'BODY') continue;
+        const cs = getComputedStyle(el);
+        if (cs.visibility === 'hidden' || cs.pointerEvents === 'none') continue;
+        const sg = el.matches(STRONG);
+        if (!sg && !el.matches(WEAK)) {
+          if (cs.cursor !== 'pointer') continue;
+          const p = parentOf(el);
+          if (p && getComputedStyle(p).cursor === 'pointer') continue;
+        }
+        if (!isAvailable(el)) continue;
+        all.add(el);
+        if (sg) strong.add(el);
+      }
+      const list = [...all], hasDesc = new Set();
+      for (const el of list) { let p = parentOf(el); while (p) { hasDesc.add(p); p = parentOf(p); } }
+      let kept = list.filter((el) => strong.has(el) || !hasDesc.has(el));
+      const ks = new Set(kept);
+      kept = kept.filter((el) => {
+        if (el.tagName === 'LABEL' && el.control && ks.has(el.control)) return false;
+        let p = parentOf(el);
+        while (p) { if (ks.has(p) && strong.has(p)) return false; p = parentOf(p); }
+        return true;
+      });
+      const items = kept.map((el) => { const r = el.getBoundingClientRect(); return { el, cand: true, x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height, color: paint(el, 0) }; });
+      if (!items.length) return items;
+      const tags = new Set(kept.map((e) => e.tagName)), anySvg = kept.some((e) => e instanceof SVGElement);
+      for (const { el, rc } of near) {
+        if (all.has(el)) continue;
+        if (!(tags.has(el.tagName) || (anySvg && el instanceof SVGElement))) continue;
+        const x = rc.left + rc.width / 2, y = rc.top + rc.height / 2;
+        if (items.some((i) => Math.hypot(i.x - x, i.y - y) < S * 0.4)) continue;
+        items.push({ el, cand: false, x, y, w: rc.width, h: rc.height, color: null });
+      }
+      return items;
+    }
+    function nearestSeed(items, x, y, S) {
+      let best = null, bd = Infinity;
+      for (const it of items) {
+        if (!it.cand) continue;
+        const d = Math.hypot(it.x - x, it.y - y);
+        if (d < bd) { bd = d; best = it; }
+      }
+      return best && bd <= Math.max(S * 0.8, 12) ? best : null;
+    }
+
+    const angDiff = (a, b) => { let d = Math.abs(a - b) % Math.PI; if (d > Math.PI / 2) d = Math.PI - d; return d; };
+    function chainFrom(items, seed) {
+      const R = Math.PI / 180, P = { span: 1.5, ang: 28, cons: 25, vote: 1.12 };
+      let E = items;
+      if (E.length > 900) E = E.slice().sort((p, q) => Math.hypot(p.x - seed.x, p.y - seed.y) - Math.hypot(q.x - seed.x, q.y - seed.y)).slice(0, 900);
+      if (E.length < 2) return [seed];
+      const phi = new Map();
+      for (const a of E) {
+        const ds = [];
+        for (const b of E) if (b !== a) ds.push({ b, d: Math.hypot(b.x - a.x, b.y - a.y) });
+        ds.sort((p, q) => p.d - q.d);
+        const near = ds[0].d;
+        let sc = 0, ss = 0, cnt = 0;
+        for (const q of ds) { if (q.d > near * P.vote || cnt >= 4) break; const th = Math.atan2(q.b.y - a.y, q.b.x - a.x); sc += Math.cos(2 * th); ss += Math.sin(2 * th); cnt++; }
+        let ang = 0.5 * Math.atan2(ss, sc);
+        if (cnt > 1 && Math.hypot(sc, ss) / cnt < 0.5) ang = Math.atan2(ds[0].b.y - a.y, ds[0].b.x - a.x);
+        phi.set(a, ang);
+      }
+      const cosA = Math.cos(P.ang * R);
+      const look = (a, sign) => {
+        const t = phi.get(a), ux = Math.cos(t) * sign, uy = Math.sin(t) * sign;
+        let best = null, bd = Infinity;
+        for (const b of E) {
+          if (b === a) continue;
+          const vx = b.x - a.x, vy = b.y - a.y, d = Math.hypot(vx, vy);
+          if (d >= bd || (vx * ux + vy * uy) / d < cosA) continue;
+          bd = d; best = b;
+        }
+        return best ? { b: best, d: bd } : null;
+      };
+      const side = new Map();
+      for (const a of E) side.set(a, [look(a, 1), look(a, -1)]);
+      const has = (a, b) => side.get(a).some((s) => s && s.b === b);
+      let id = 0;
+      for (const e of E) e.__id = id++;
+      const links = [], seen = new Set();
+      for (const a of E) for (const s of side.get(a)) {
+        if (!s || !has(s.b, a) || angDiff(phi.get(a), phi.get(s.b)) > P.cons * R) continue;
+        const k = Math.min(a.__id, s.b.__id) + ':' + Math.max(a.__id, s.b.__id);
+        if (seen.has(k)) continue;
+        seen.add(k); links.push({ a, b: s.b, d: s.d });
+      }
+      if (!links.length) return [seed];
+      const m = median(links.map((e) => e.d)), adj = new Map();
+      for (const e of links) {
+        if (!(e.a.cand && e.b.cand && e.d <= P.span * m)) continue;
+        if (!adj.has(e.a)) adj.set(e.a, []);
+        if (!adj.has(e.b)) adj.set(e.b, []);
+        adj.get(e.a).push(e.b); adj.get(e.b).push(e.a);
+      }
+      const comp = new Set([seed]), q = [seed];
+      while (q.length) { const n = q.pop(); for (const k of adj.get(n) || []) if (!comp.has(k)) { comp.add(k); q.push(k); } }
+      if (comp.size < 2) return [seed];
+      const start = [...comp].find((n) => (adj.get(n) || []).length <= 1) || seed;
+      const out = [start], used = new Set([start]);
+      let cur = start;
+      for (;;) { const nx = (adj.get(cur) || []).find((n) => !used.has(n)); if (!nx) break; out.push(nx); used.add(nx); cur = nx; }
+      return out.includes(seed) ? out : [seed];
+    }
+    function windowOf(L, ci, want, guard, cap) {
+      const M = Math.max(1, Math.min(want, L));
+      let best = null;
+      for (let s = Math.max(0, ci - M + 1); s <= Math.min(ci, L - M); s++) {
+        const l = s, r = L - s - M, o = (l === 1 ? 1 : 0) + (r === 1 ? 1 : 0), d = Math.abs(ci - (s + (M - 1) / 2));
+        if (!best || o < best.o || (o === best.o && d < best.d)) best = { s, o, l, r, d };
+      }
+      let a = best.s, b = best.s + M;
+      if (guard) {
+        if (best.l === 1 && b - a < cap) a = 0;
+        if (best.r === 1 && b - a < cap) b = L;
+      }
+      return { a, b };
+    }
+
+    function hover(el, x, y) {
+      const base = { bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y, screenX: x, screenY: y, button: 0, buttons: 0 };
+      const P = typeof PointerEvent === 'function' ? PointerEvent : MouseEvent;
+      const ptr = { pointerId: 1, pointerType: 'mouse', isPrimary: true };
+      el.dispatchEvent(new P('pointerover', { ...base, ...ptr }));
+      el.dispatchEvent(new P('pointerenter', { ...base, ...ptr, bubbles: false }));
+      el.dispatchEvent(new MouseEvent('mouseover', base));
+      el.dispatchEvent(new MouseEvent('mouseenter', { ...base, bubbles: false }));
+      el.dispatchEvent(new P('pointermove', { ...base, ...ptr }));
+      el.dispatchEvent(new MouseEvent('mousemove', base));
+    }
+    function clickEl(el, x, y) {
+      const base = { bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y, screenX: x, screenY: y, button: 0 };
+      const P = typeof PointerEvent === 'function' ? PointerEvent : MouseEvent;
+      const ptr = { pointerId: 1, pointerType: 'mouse', isPrimary: true };
+      el.dispatchEvent(new P('pointerdown', { ...base, ...ptr, buttons: 1 }));
+      el.dispatchEvent(new MouseEvent('mousedown', { ...base, buttons: 1 }));
+      el.dispatchEvent(new P('pointerup', { ...base, ...ptr, buttons: 0 }));
+      el.dispatchEvent(new MouseEvent('mouseup', { ...base, buttons: 0 }));
+      el.dispatchEvent(new MouseEvent('click', { ...base, buttons: 0, detail: 1 }));
+    }
+    const pressCenter = (el) => { const r = el.getBoundingClientRect(), x = r.left + r.width / 2, y = r.top + r.height / 2; hover(el, x, y); clickEl(el, x, y); };
+
+    function makeTarget(it) {
+      return { el: it.el, pgx: it.x + window.scrollX, pgy: it.y + window.scrollY, S: Math.max(it.w, it.h), again: false, before: sig(it.el) };
+    }
+    function findAnyAt(t) {
+      const x = t.pgx - window.scrollX, y = t.pgy - window.scrollY;
+      for (const el of document.elementsFromPoint(x, y)) {
+        if (el.closest && el.closest('[data-carter]')) continue;
+        const r = el.getBoundingClientRect(), sz = Math.max(r.width, r.height);
+        if (sz < t.S * 0.6 || sz > t.S * 1.6) continue;
+        if (Math.hypot(r.left + r.width / 2 - x, r.top + r.height / 2 - y) > Math.max(10, t.S * 0.7)) continue;
+        return el;
+      }
+      return null;
+    }
+    function fireTarget(t) {
+      let el = t.el;
+      if (!el.isConnected) { el = findAnyAt(t); if (!el) return; t.el = el; }
+      if (t.again && !(el.matches(SEAT) ? seatAvail(el) : isAvailable(el))) return;
+      const r = el.getBoundingClientRect(), x = r.left + r.width / 2, y = r.top + r.height / 2;
+      try { hover(el, x, y); t.before = sig(el); clickEl(el, x, y); } catch (_) {}
+    }
+    function flipTarget(t) {
+      const el = t.el.isConnected ? t.el : findAnyAt(t);
+      if (el) { try { pressCenter(el); } catch (_) {} }
+    }
+    function picked(t) {
+      const el = t.el.isConnected ? t.el : findAnyAt(t);
+      if (!el) return false;
+      if (el.matches(SEAT)) return isSelectedLike(el);
+      return isSelectedLike(el) || sig(el) !== t.before;
+    }
+
+    async function pickOne(t, my) {
+      const start = performance.now();
+      let retried = false, i = 0;
+      fireTarget(t);
+      for (;;) {
+        if (my !== epoch) return false;
+        if (picked(t)) { seatTick(); return true; }
+        if (cutWait) return false;
+        const now = performance.now();
+        if (now - start >= 260) return false;
+        if (!retried && now - start >= 100) { retried = true; t.again = true; fireTarget(t); }
+        if (++i < 40) await yieldNow(); else await sleep(3);
+      }
+    }
+
+    async function verifySeats(T, my) {
+      const t0 = performance.now();
+      let tries = 0, i = 0, nextAt = t0 + 70;
+      for (;;) {
+        if (my !== epoch) return;
+        const lost = T.filter((t) => !picked(t));
+        if (!lost.length) return;
+        if (cutWait) return;
+        const now = performance.now();
+        if (now - t0 >= 1100) { log({ selected: 'missed', n: lost.length }); return; }
+        if (tries < 3 && now >= nextAt) {
+          tries++; nextAt = now + 110;
+          lost.forEach((t) => { t.again = true; fireTarget(t); });
+          log({ selected: 'retry', n: lost.length });
+        }
+        if (++i < 40) await yieldNow(); else await sleep(3);
+      }
+    }
+
+    const RES_EXACT = /^(reserve( now)?|reserve (seats?|tickets?)|reserve selected( seats?| tickets?)?)$/i;
+    function findReserve() {
+      const f = fastReserve();
+      if (f) return f;
+      let best = null, bs = 0;
+      for (const el of document.querySelectorAll('button,[role=button],a,input[type=submit],input[type=button],[data-testid*="reserve" i],[data-bdd*="reserve" i]')) {
+        if (el.closest('[data-carter]')) continue;
+        const txt = (el.textContent || el.value || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+        let score = 0;
+        if (RES_EXACT.test(txt)) score = 3;
+        else if (/\breserve\b/i.test(txt) && txt.length < 40) score = 2;
+        else if (/reserve/i.test((el.getAttribute('data-testid') || '') + (el.getAttribute('data-bdd') || ''))) score = 1;
+        if (score > bs && visible(el)) { best = el; bs = score; }
+      }
+      return best;
+    }
+    const enabled = (el) => !el.disabled && el.getAttribute('aria-disabled') !== 'true' && !/\bdisabled\b/i.test(el.getAttribute('class') || '');
+    async function reserveNow(my, t0) {
+      stage = 'reserve';
+      const end = performance.now() + 4000;
+      let b = null, sawDisabled = false, i = 0;
+      while (performance.now() < end) {
+        if (my !== epoch) return;
+        if (!b || !b.isConnected) b = findReserve();
+        if (b && enabled(b)) {
+          markReserved();
+          try { pressCenter(b); } catch (_) {}
+          log({ reserve: 'clicked', ms: Math.round(performance.now() - t0) });
+          tick(0, TICK.reserve);
+          watchDialogs();
+          return;
+        }
+        sawDisabled = sawDisabled || !!b;
+        if (++i < 80) await yieldNow(); else await sleep(8);
+      }
+      log({ reserve: sawDisabled ? 'button not ready' : 'button not found' });
+    }
+
+    async function grab(seedEl, x, y) {
+      const my = ++epoch, t0 = performance.now();
+      stage = 'select'; cutWait = false; orphanTries = 0; ctx = null;
+      watchDialogs();
+      const rc0 = seedEl.getBoundingClientRect(), S = Math.max(rc0.width, rc0.height);
+      let items = [], seed = null, fast = false;
+      if (seedEl.matches && seedEl.matches(SEAT)) {
+        try { items = fastRow(seedEl); seed = items.find((i) => i.el === seedEl) || null; fast = !!seed && items.length >= 3; } catch (_) {}
+      }
+      if (!fast) {
+        const Rg = Math.max(90, S * 16);
+        const region = { l: x - Rg, t: y - Rg, r: x + Rg, b: y + Rg };
+        const root = scanRoot(seedEl, region);
+        items = [];
+        try { items = scanSeats(region, S, root); } catch (_) {}
+        seed = nearestSeed(items, x, y, S);
+        if (!seed && root !== document) {
+          try { items = scanSeats(region, S, document); } catch (_) {}
+          seed = nearestSeed(items, x, y, S);
+        }
+        if (!seed) { stage = 'idle'; log({ pack: 0, why: 'no seat found under the click' }); return; }
+        for (const it of items) if (it.cand && it !== seed && !sameKind(it.color, seed.color)) it.cand = false;
+      }
+      let chain = [];
+      try { chain = chainFrom(items, seed); } catch (_) { chain = [seed]; }
+      const cap = Math.min(HARD_CAP, siteLimit || HARD_CAP);
+      const want = st.tgQty === 'max' ? cap : Math.min(st.tgQty, cap);
+      const { a, b } = windowOf(chain.length, Math.max(0, chain.indexOf(seed)), want, true, cap);
+      const all = chain.map(makeTarget), T = all.slice(a, b);
+      ctx = { all, a, b, T };
+      log({ pack: chain.length, pick: T.length, want: st.tgQty, scan: Math.round(performance.now() - t0) });
+      T.forEach((t) => { fireTarget(t); seatTick(); });
+      log({ selected: T.length, ms: Math.round(performance.now() - t0) });
+      await verifySeats(T, my);
+      if (my !== epoch) return;
+      let live = T.filter(picked);
+      const need = siteLimit ? Math.min(T.length, siteLimit) : T.length;
+      if (live.length < need) {
+        stage = 'idle';
+        log({ reserve: 'skipped', why: live.length + '/' + need + ' seats selected' });
+        return;
+      }
+      if (siteLimit && live.length > siteLimit) {
+        live.slice(siteLimit).forEach(flipTarget);
+        log({ limit: siteLimit, trimmed: live.length - siteLimit });
+        live = live.slice(0, siteLimit);
+        ctx.T = live;
+        await sleep(60);
+        if (my !== epoch) return;
+      }
+      if (!st.tgReserve) { stage = 'idle'; log({ reserve: 'off', seats: live.length }); return; }
+      await reserveNow(my, t0);
+    }
+
+    function onError(text) {
+      if (performance.now() - errorAt < 1500) return;
+      errorAt = performance.now();
+      epoch++; stage = 'idle';
+      log({ error: 'tickets not available', say: norm(text).slice(0, 60) });
+      errorSound();
+    }
+    async function afterLimit(n) {
+      const my = epoch;
+      const T = ctx ? ctx.T : [];
+      const live = T.filter(picked);
+      if (live.length > n) {
+        live.slice(n).forEach(flipTarget);
+        ctx.T = live.slice(0, n);
+        log({ limit: n, trimmed: live.length - n });
+      }
+      await sleep(90);
+      if (my !== epoch) return;
+      if (st.tgReserve) await reserveNow(my, performance.now());
+    }
+    async function extendOne() {
+      const c = ctx, my = epoch;
+      if (!c || orphanTries >= 3) { log({ orphan: 'gave up' }); return; }
+      orphanTries++;
+      const L = c.all.length;
+      let t = null;
+      if (L - c.b === 1) t = c.all[c.b];
+      else if (c.a === 1) t = c.all[0];
+      else if (c.b < L) t = c.all[c.b];
+      else if (c.a > 0) t = c.all[c.a - 1];
+      if (!t) { log({ orphan: 'no seat found' }); return; }
+      stage = 'select';
+      const gotIt = await pickOne(t, my);
+      if (my !== epoch) return;
+      const i = c.all.indexOf(t);
+      if (i >= c.b) c.b = i + 1; else c.a = i;
+      if (gotIt) c.T.push(t);
+      log({ selected: 'extra', why: 'single seat left open', n: c.T.length });
+      if (st.tgReserve) await reserveNow(my, performance.now());
+    }
+
+    const DLG = '[role=dialog],[role=alertdialog],[aria-modal="true"],dialog[open],[class*="modal" i],[class*="dialog" i],[class*="popup" i],[class*="overlay" i],[data-testid*="modal" i],[data-testid*="dialog" i],[data-testid*="alert" i]';
+    const OK_TIERS = [/^agree\s*(&|and)\s*continue$/, /^accept\s*(&|and)\s*continue$/, /^continue$/, /^agree$/, /^accept$/, /^ok(ay)?$/, /^got it$/, /^confirm$/, /^yes(,.*)?$/, /^submit$/, /^proceed$/, /^understood$|^i understand$/, /^try again$|^retry$/, /^close$|^dismiss$/];
+    const LOOSE = [/agree/, /accept/, /continue/, /\bok\b/, /confirm/, /submit/, /close|dismiss/];
+    const NO = /^(cancel|no|no thanks|not now|back|go back|decline|exit|leave|x|\u00d7)$/;
+    const BAD = /panel|remove|delete|clear/;
+    const ERR = /(went wrong|sorry|not available|unavailable|no longer|error|failed|unable to|could(?: ?n.t| not)|expired|already taken|just taken|try again)/i;
+    const ORPHAN = /single seat|one seat|leav(e|ing) (a |1 )?(single |one )?seat|seats?.{0,25}(left|leaving) (open|empty|alone)|orphan/i;
+    const LIMIT_RE = /(?:limit(?: of| is)?|maximum(?: of)?|max(?:imum)?|up to)\D{0,20}(\d+)/i;
+    const norm = (s) => s.replace(/&amp;/g, '&').replace(/\s+/g, ' ').trim().toLowerCase();
+    const clickedAt = new WeakMap();
+    function parseLimit(text) {
+      if (!/ticket|seat/i.test(text)) return 0;
+      const m = LIMIT_RE.exec(text), n = m ? +m[1] : 0;
+      return n >= 1 && n <= 12 ? n : 0;
+    }
+    function findDialogs() {
+      const out = [];
+      for (const d of document.querySelectorAll(DLG)) {
+        if (d.closest('[data-carter]') || !visible(d)) continue;
+        const r = d.getBoundingClientRect();
+        if (r.width < 120 || r.height < 60) continue;
+        const aria = d.matches('[role=dialog],[role=alertdialog],[aria-modal="true"],dialog[open]');
+        if (!aria) { const cs = getComputedStyle(d); if (!/fixed|absolute|sticky/.test(cs.position)) continue; }
+        const btns = [];
+        for (const b of d.querySelectorAll('button,[role=button],a[href],input[type=button],input[type=submit]')) {
+          if (!visible(b)) continue;
+          const text = norm(b.innerText || b.textContent || b.value || '');
+          const label = norm(b.getAttribute('aria-label') || '');
+          btns.push({ el: b, text: text || label, icon: !text && /close|dismiss/.test(label) });
+        }
+        if (btns.length) out.push({ el: d, btns, aria, text: (d.innerText || '').slice(0, 500) });
+      }
+      return out;
+    }
+    const panelLike = (d) => /select your ticket type|ticket selection/i.test(d.text) || d.btns.some((b) => RES_EXACT.test(b.text) || /ticket selection panel|your tickets/i.test(b.text));
+    function chooseButton(btns, allowIcon, allowSingle) {
+      let best = null, bi = 1e9;
+      for (const b of btns) {
+        if (NO.test(b.text) || BAD.test(b.text) || !enabled(b.el)) continue;
+        let i = OK_TIERS.findIndex((re) => re.test(b.text));
+        if (i < 0) { const j = LOOSE.findIndex((re) => re.test(b.text)); if (j >= 0) i = OK_TIERS.length + j; }
+        if (i < 0 && b.icon && allowIcon) i = OK_TIERS.length + LOOSE.length;
+        if (i < 0 && allowSingle && btns.filter((x) => !NO.test(x.text) && !BAD.test(x.text)).length === 1 && b.text) i = OK_TIERS.length + LOOSE.length + 1;
+        if (i >= 0 && i < bi) { bi = i; best = b; }
+      }
+      return best;
+    }
+    function handleDialogs() {
+      if (!engineOn() || performance.now() > watchUntil) return;
+      const nowD = performance.now();
+      if (nowD - lastDlg < 30) return;
+      lastDlg = nowD;
+      for (const d of findDialogs()) {
+        if (panelLike(d)) continue;
+        const isErr = ERR.test(d.text), n = parseLimit(d.text);
+        const c = chooseButton(d.btns, isErr, d.aria);
+        if (!c) continue;
+        const last = clickedAt.get(c.el) || 0;
+        if (performance.now() - last < 700) continue;
+        clickedAt.set(c.el, performance.now());
+        if (n) { siteLimit = n; cutWait = true; }
+        try { pressCenter(c.el); } catch (_) {}
+        log({ dialog: 'cleared', clicked: c.text || 'close', text: norm(d.text).slice(0, 44) });
+        if (n) { log({ limit: n }); if (stage === 'reserve') afterLimit(n); }
+        else if (stage === 'reserve' && ORPHAN.test(d.text)) extendOne();
+        else if (isErr && stage !== 'idle') onError(d.text);
+        return;
+      }
+    }
+    let dmo = null, dTimer = null, watchUntil = 0, lastDlg = 0;
+    function watchDialogs() {
+      watchUntil = performance.now() + 10000;
+      if (!dmo) { dmo = new MutationObserver(handleDialogs); dmo.observe(document.documentElement, { subtree: true, childList: true }); }
+      if (!dTimer) dTimer = setInterval(() => { if (performance.now() > watchUntil) stopDialogs(); else handleDialogs(); }, 60);
+    }
+    function stopDialogs() { if (dmo) { dmo.disconnect(); dmo = null; } if (dTimer) { clearInterval(dTimer); dTimer = null; } }
+
+    const block = (e) => { e.preventDefault(); e.stopImmediatePropagation(); };
+    const shiftOnly = (e) => e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey;
+    function onDown(e) {
+      if (!e.isTrusted) return;
+      if (e.type === 'mousedown') { if (Date.now() < swallowUntil) block(e); return; }
+      if (e.button !== 0 || !shiftOnly(e) || !engineOn()) return;
+      if (e.target && e.target.hasAttribute && e.target.hasAttribute('data-carter')) return;
+      const seedEl = seedAt(e.clientX, e.clientY);
+      if (!seedEl) return;
+      block(e);
+      swallowUntil = Date.now() + 500;
+      primeAudio();
+      grab(seedEl, e.clientX, e.clientY);
+    }
+    const guard = (e) => { if (e.isTrusted && Date.now() < swallowUntil) block(e); };
+    const o = { capture: true, passive: false };
+    ['pointerdown', 'mousedown'].forEach((t) => window.addEventListener(t, onDown, o));
+    ['pointerup', 'mouseup', 'click', 'dblclick', 'selectstart', 'dragstart'].forEach((t) => window.addEventListener(t, guard, o));
+
+    setInterval(() => {
+      if (ignored()) { onIgnored(); return; }
+      if (suspended) { suspended = false; announced = false; }
+    }, 250);
+
+    function setPower(v) {
+      st.tgOn = v; save();
+      log({ tixgrab: v ? 'on' : 'off' });
+      if (!v) { epoch++; stage = 'idle'; stopDialogs(); } else primeAudio();
+      if (ui) ui.render();
+    }
+    function setQty(v) {
+      st.tgQty = v; save();
+      log({ tix_quantity: v });
+      if (ui) ui.render();
+    }
+    function setReserve(v) {
+      st.tgReserve = v; save();
+      log({ tix_reserve: v ? 'auto' : 'off' });
+      if (ui) ui.render();
+    }
+    function resetAll() {
+      epoch++; stage = 'idle'; ctx = null; cutWait = false; siteLimit = 0; orphanTries = 0;
+      try { sessionStorage.removeItem(RES_KEY); } catch (_) {}
+    }
+
+    api.tPower = () => setPower(!st.tgOn);
+    api.tQty = () => setQty(QTY[(QTY.indexOf(st.tgQty) + 1) % QTY.length]);
+    api.tReserve = () => setReserve(!st.tgReserve);
+    api.tReset = resetAll;
+    api.tTick = () => tick(0, TICK.seat);
+
+    if (ignored()) onIgnored();
+  })();
+})();
